@@ -1,0 +1,51 @@
+[project]
+name = "travel-agent"
+version = "0.1.0"
+description = "Мультиагентный планировщик путешествий: LangGraph + GigaChat + MCP"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.34",
+    "pydantic>=2.10",
+    "pydantic-settings>=2.7",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "aiosqlite>=0.20",
+    "asyncpg>=0.30",
+    # В mcp 2.x убран RequestContext, который импортирует langchain-mcp-adapters.
+    "mcp>=1.20,<2",
+    "langgraph>=1.0,<2",
+    "langchain-core>=1.0,<2",
+    "langchain-gigachat>=0.5,<0.6",
+    "langchain-mcp-adapters>=0.2",
+    "structlog>=25.1",
+    "prometheus-fastapi-instrumentator>=7.0",
+    "tzdata>=2025.1",
+]
+
+[project.optional-dependencies]
+langfuse = ["langfuse>=4,<5", "langchain>=1.0,<2"]
+
+[dependency-groups]
+dev = ["pytest>=8.3", "pytest-asyncio>=0.25", "ruff>=0.9"]
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["core_service*", "ml_service*"]
+
+[tool.setuptools.package-data]
+ml_service = ["static/*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 125
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "ASYNC"]

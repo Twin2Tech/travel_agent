@@ -1,0 +1,45 @@
+name: travel-agent
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: travel
+      POSTGRES_USER: travel
+      POSTGRES_PASSWORD: travel # БД доступна только внутри сети compose
+    volumes:
+      - pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U travel -d travel"]
+      interval: 5s
+      retries: 10
+
+  core-service:
+    build: .
+    command: uvicorn core_service.main:create_app --factory --host 0.0.0.0 --port 8100
+    environment:
+      CORE_DATABASE_URL: postgresql+asyncpg://travel:travel@db:5432/travel
+    depends_on:
+      db: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8100/healthz', timeout=2)"]
+      interval: 5s
+      retries: 20
+
+  ml-service:
+    build: .
+    command: uvicorn ml_service.main:create_app --factory --host 0.0.0.0 --port 8000
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      LOG_JSON: "true"
+      MCP_BASE_URL: http://core-service:8100/mcp/
+      HISTORY_DATABASE_URL: postgresql+asyncpg://travel:travel@db:5432/travel
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      core-service: { condition: service_healthy }
+
+volumes:
+  pg:
