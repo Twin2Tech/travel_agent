@@ -26,6 +26,7 @@ MAX_ITERS = 6
 async def run_subagent_loop(
     *, domain: Domain, operation: Operation, gateway: LLMGateway, tools: list[BaseTool], system_prompt: str,
     user_prompt: str, config: RunnableConfig, precheck: Callable[[str, dict[str, Any]], str | None] | None = None,
+    on_finish: Callable[[list[ToolResult]], str | None] | None = None,
 ) -> SubAgentOutput:
     by_name = {tool.name: tool for tool in tools}
     llm = gateway.for_role(f"subagent:{domain}")
@@ -43,6 +44,12 @@ async def run_subagent_loop(
             break
         messages.append(ai)
         if not ai.tool_calls:
+            # Один раз напоминаем о несделанном; настаивать дальше нельзя — модель могла задать нужный вопрос.
+            if on_finish and (reminder := on_finish(results)):
+                on_finish = None
+                log.info("subagent_reminder", domain=domain, reminder=reminder)
+                messages.append(HumanMessage(reminder))
+                continue
             summary = ai.text.strip()
             break
         for n, call in enumerate(ai.tool_calls):

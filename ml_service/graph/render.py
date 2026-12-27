@@ -15,6 +15,9 @@ DOMAIN_RU: dict[Domain, str] = {
 }
 
 
+_PINNED_RU = {"outbound": "билет туда", "return": "билет обратно", "hotel": "отель"}
+
+
 def rub(value: int) -> str:
     return f"{value:,}".replace(",", " ") + " ₽"
 
@@ -26,17 +29,20 @@ def ru_date(iso: str) -> str:
 def _ticket(t: dict[str, Any], ref: str = "") -> str:
     transfers = "без пересадок" if not t["transfers"] else f"пересадок: {t['transfers']}"
     baggage = "багаж включён" if t["baggage"] else "без багажа"
+    night = ", ночной рейс" if t.get("night") else ""
     return (
         f"{ref}{t['transport']} {t['carrier']} {t['number']}, {t['origin']} → {t['destination']}, "
-        f"{t['depart_at']} – {t['arrive_at']} (в пути {t['duration']}), {transfers}, {baggage} — {rub(t['price_total'])}"
+        f"{t['depart_at']} – {t['arrive_at']} (в пути {t['duration']}), "
+        f"{transfers}, {baggage}{night} — {rub(t['price_total'])}"
     )
 
 
 def _hotel(h: dict[str, Any], ref: str = "") -> str:
     price = f" — {rub(h['price_total'])}" if "price_total" in h else ""
+    check_in = f"заезд {ru_date(h['check_in'])}, " if h.get("check_in") else ""
     return (
         f"{ref}{h['name']}, {h['stars']}★, рейтинг {h['rating']}, питание: {h['meal']}, до центра {h['center_km']} км, "
-        f"{', '.join(h['amenities'])}; ночей: {h['nights']}, номеров: {h['rooms']}{price}"
+        f"{', '.join(h['amenities'])}; {check_in}ночей: {h['nights']}, номеров: {h['rooms']}{price}"
     )
 
 
@@ -87,6 +93,8 @@ def render_plan(plan: dict[str, Any], *, with_ids: bool = False) -> str:
 def render_trip(trip: dict[str, Any], *, with_ids: bool = False) -> str:
     head = f"[trip_id={trip['id']}] " if with_ids else ""
     who = f"\nЕдут: {', '.join(trip['travelers'])}" if trip.get("travelers") else ""
+    if pinned := trip["params"].get("pinned"):
+        who += f"\nЗакреплено по просьбе пользователя: {', '.join(_PINNED_RU[kind] for kind in pinned)}"
     text = f"{head}{trip['title']} (версия {trip['revision']}){who}\n{render_plan(trip['plan'], with_ids=with_ids)}"
     if with_ids:
         # Действующие требования нужны планировщику, чтобы менять их, а не задавать заново.

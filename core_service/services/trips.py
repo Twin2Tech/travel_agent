@@ -29,7 +29,13 @@ _PARAM_RU = {
     "priority": "приоритет", "flex_days": "гибкость дат", "transport": "транспорт", "direct_only": "только без пересадок",
     "no_night": "без ночных рейсов", "baggage": "багаж включён", "hotel_min_stars": "минимум звёзд",
     "hotel_min_rating": "минимальный рейтинг", "hotel_max_center_km": "до центра, км", "meal": "питание",
-    "amenities": "удобства",
+    "amenities": "удобства", "pinned": "закреплено", "guests": "без профиля",
+}
+# Новые требования к позиции снимают её прежнее закрепление: иначе они ни на что не повлияют.
+_HOTEL_PARAMS = ("hotel_min_stars", "hotel_min_rating", "hotel_max_center_km", "meal", "amenities")
+_TICKET_PARAMS = ("transport", "direct_only", "no_night", "baggage")
+_ITEM_PARAMS: dict[ItemKind, tuple[str, ...]] = {
+    "outbound": _TICKET_PARAMS, "return": _TICKET_PARAMS, "hotel": _HOTEL_PARAMS,
 }
 # Что можно ослабить, если под ограничения ничего не нашлось.
 _RELAXATIONS: tuple[tuple[str, dict[str, Any]], ...] = (
@@ -72,22 +78,30 @@ async def create(db: AsyncSession, user_id: int, raw: dict[str, Any], today: dat
 
 
 async def update(
-    db: AsyncSession, user_id: int, trip_id: int | None, patch: dict[str, Any], keep: list[ItemKind], today: date
+    db: AsyncSession, user_id: int, trip_id: int | None, patch: dict[str, Any], keep: list[ItemKind], today: date,
+    release: list[ItemKind] | None = None,
 ) -> dict[str, Any]:
+    """`keep` закрепляет позиции и для следующих изменений, `release` снимает закрепление."""
     trip = await get(db, user_id, trip_id)
-    if not patch:
-        raise BusinessError("NOTHING_TO_CHANGE", (
-            "Не указано, что изменить в поездке: keep только закрепляет позиции. "
-            "Чтобы удешевить остальное, нужен ещё priority=cheap."
-            if keep else "Не указано, что изменить в поездке."
-        ))
     old = TripParams.model_validate(trip.params)
+    if not patch and not set(release or []) & set(old.pinned):
+        return await _pin_only(db, trip, old, keep)
     notices: list[dict[str, str]] = []
+    pinned = [kind for kind in _KIND_RU if kind in keep or (kind in old.pinned and kind not in (release or []))]
+    for kind in [k for k in pinned if k not in keep]:
+        if any(name in patch and patch[name] != trip.params.get(name) for name in _ITEM_PARAMS[kind]):
+            pinned.remove(kind)
+            notices.append(notice(
+                "warning", "PIN_RELEASED",
+                f"Закрепление снято ({_KIND_RU[kind]}): к этой позиции появились новые требования.",
+            ))
 
     merged = trip.params | patch
     if "date_from" in patch and "date_to" not in patch:  # сдвиг начала сохраняет длительность
         merged["date_to"] = patch["date_from"] + timedelta(days=old.nights)
-    if "traveler_ids" not in patch:
+    if "traveler_ids" in patch:
+        merged["guests"] = 0
+    else:
         if patch.get("adults") or patch.get("children"):
             merged["traveler_ids"] = []  # состав задан числом — профили больше не используются
         else:
@@ -98,10 +112,40 @@ async def update(
     params = make_params(merged, today)
     party, params.traveler_ids = await _party(db, user_id, params)
 
-    locked, lock_notices = _locks(trip.plan, old, params, keep)
+    if params.traveler_ids:
+        # «Нас двое», а профиль завели одному: второй по-прежнему едет, иначе цена молча уменьшится.
+        missing = old.adults - party.adults if not old.traveler_ids and not old.children else 0
+        if missing > 0:
+            params.guests = missing
+            party.adults += missing
+            notices.append(notice("warning", "GUESTS_KEPT", (
+                f"Расчёт по-прежнему на {party.total} чел., профили есть не у всех. Если едет меньше людей, скажите."
+            )))
+        params.adults = params.children = 0
+
+    locked, lock_notices = _locks(trip.plan, old, params, pinned)
+    params.pinned = list(locked)
     notices += lock_notices
     variants = await _feasible(db, params, party, today, locked=locked, current=trip.plan["refs"])
     return await _apply(db, trip, params, variants, party, notices)
+
+
+async def _pin_only(db: AsyncSession, trip: Trip, params: TripParams, keep: list[ItemKind]) -> dict[str, Any]:
+    """«Отель оставь» без других правок: запоминаем закрепление, план не пересчитываем."""
+    if not set(keep) - set(params.pinned):
+        raise BusinessError("NOTHING_TO_CHANGE", "Не указано, что изменить в поездке.")
+    locked, notices = _locks(trip.plan, params, params, [k for k in _KIND_RU if k in keep or k in params.pinned])
+    if list(locked) == params.pinned:
+        raise BusinessError("KEEP_IMPOSSIBLE", "Закрепить нечего: билеты входят в пакетный тур и отдельно не выбираются.")
+    old_params = trip.params
+    db.add(TripRevision(trip_id=trip.id, revision=trip.revision, params=old_params, plan=trip.plan))
+    params.pinned = list(locked)
+    trip.params = params.model_dump(mode="json")
+    trip.revision += 1
+    await db.flush()
+    return {
+        "trip": await view(db, trip), "changes": diff(old_params, trip.plan, trip.params, trip.plan), "notices": notices,
+    }
 
 
 async def replace_item(
@@ -174,9 +218,13 @@ async def delete(db: AsyncSession, user_id: int, trip_id: int) -> str:
 
 
 async def view(db: AsyncSession, trip: Trip) -> dict[str, Any]:
+    guests = trip.params.get("guests")
     return {
         "id": trip.id, "title": trip.title, "revision": trip.revision,
-        "travelers": await travelers_service.names(db, trip.params["traveler_ids"]),
+        "travelers": [
+            *await travelers_service.names(db, trip.params["traveler_ids"]),
+            *([f"ещё {guests} без профиля"] if guests else []),
+        ],
         "params": trip.params, "plan": trip.plan,
     }
 
@@ -208,10 +256,15 @@ def make_params(raw: dict[str, Any], today: date) -> TripParams:
 
 
 async def _party(db: AsyncSession, user_id: int, params: TripParams) -> tuple[Party, list[int]]:
-    return await travelers_service.resolve_party(
+    party, ids = await travelers_service.resolve_party(
         db, user_id, traveler_ids=params.traveler_ids, adults=params.adults, children=params.children,
         on=params.date_from,
     )
+    if params.traveler_ids:
+        party.adults += params.guests
+    else:
+        params.guests = 0
+    return party, ids
 
 
 async def _existing_ids(db: AsyncSession, user_id: int, ids: list[int]) -> list[int]:
@@ -250,11 +303,12 @@ async def _feasible(
         )
     else:
         cheapest, code = None, "NO_OPTIONS"
-        message = "Под эти условия нет ни одного варианта с билетами и отелем на эти даты."
+        message = (
+            f"Под эти условия нет ни одного варианта с билетами и отелем на {params.date_from:%d.%m.%Y} — "
+            f"{params.date_to:%d.%m.%Y}."
+        )
     if suggestions:
         message += " Что поможет: " + "; ".join(f"{s['change']} — от {rub(s['total'])}" for s in suggestions) + "."
-    if locked:
-        message += " Можно также не закреплять текущие позиции плана."
     raise BusinessError(code, message, cheapest_total=cheapest, suggestions=suggestions)
 
 
@@ -262,13 +316,21 @@ async def _suggest(
     db: AsyncSession, params: TripParams, party: Party, today: date, locked: dict[str, int] | None
 ) -> list[dict[str, Any]]:
     found = []
+    if locked:
+        fitting = _within_budget(await _variants(db, params, party, today), params)
+        if fitting:
+            names = ", ".join(_KIND_RU[kind] for kind in locked)
+            found.append({"change": f"не закреплять: {names}", "total": min(v.total for v in fitting)})
     for label, patch in _RELAXATIONS:
         relaxed = params.model_copy(update=patch)
         if relaxed == params:
             continue
         fitting = _within_budget(await _variants(db, relaxed, party, today, locked), relaxed)
         if fitting:
-            found.append({"change": label, "total": min(v.total for v in fitting)})
+            best = min(fitting, key=lambda v: v.total)
+            if "flex_days" in patch:
+                label = f"сдвинуть даты на {best.date_from:%d.%m.%Y} — {best.date_to:%d.%m.%Y}"
+            found.append({"change": label, "total": best.total})
     return sorted(found, key=lambda s: s["total"])[:3]
 
 
@@ -342,7 +404,7 @@ def diff(
     return {
         "params": [
             {"what": _PARAM_RU[k], "before": old_params.get(k), "after": v}
-            for k, v in new_params.items() if old_params.get(k) != v
+            for k, v in new_params.items() if old_params.get(k, v) != v
         ],
         "items": items,
         "total_before": old_plan["total"], "total_after": new_plan["total"],

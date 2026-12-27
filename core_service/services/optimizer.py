@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import Any
 
 from core_service.db import Hotel, Ticket, Tour
@@ -64,12 +64,24 @@ def tour_total(tour: Tour, party: Party) -> int:
     return tour.price_adult * party.adults + tour.price_child * party.children
 
 
+def check_in_date(outbound: Ticket) -> date:
+    """День заселения. При прибытии среди ночи номер нужен сразу, поэтому оплачиваются сутки с предыдущего дня."""
+    arrive = outbound.arrive_at
+    return arrive.date() - timedelta(days=arrive.hour in NIGHT_HOURS)
+
+
 def stay_nights(outbound: Ticket, back: Ticket) -> int:
-    return (back.depart_at.date() - outbound.arrive_at.date()).days
+    return (back.depart_at.date() - check_in_date(outbound)).days
 
 
 def is_night(ticket: Ticket) -> bool:
-    return ticket.depart_at.hour in NIGHT_HOURS
+    """Отправление или прибытие с 00:00 до 06:00, а для самолёта — и весь перелёт через ночь.
+
+    Поезд, который просто едет ночью, ночным не считается: в нём спят.
+    """
+    if ticket.depart_at.hour in NIGHT_HOURS or ticket.arrive_at.hour in NIGHT_HOURS:
+        return True
+    return ticket.transport == "avia" and ticket.arrive_at.date() > ticket.depart_at.date()
 
 
 def ticket_ok(ticket: Ticket, params: TripParams, party: Party) -> bool:
@@ -140,7 +152,7 @@ def build_variants(
         rooms_ok = [h for h in hotels.values() if h.rooms_left >= rooms_needed(h, party)]
         for o in out:
             for b in back:
-                # Отель нужен с даты прибытия: ночь в поезде или самолёте не оплачиваем.
+                # Отель нужен с прибытия: ночь в поезде или самолёте не оплачиваем.
                 hotel_nights = stay_nights(o, b)
                 if hotel_nights < 1:
                     continue
@@ -215,7 +227,7 @@ def ticket_view(t: Ticket, party: Party) -> dict[str, Any]:
         "carrier": t.carrier, "number": t.number, "origin": t.origin, "destination": t.destination,
         "depart_at": t.depart_at.strftime("%d.%m.%Y %H:%M"), "arrive_at": t.arrive_at.strftime("%d.%m.%Y %H:%M"),
         "duration": f"{t.duration_min // 60} ч {t.duration_min % 60} мин", "transfers": t.transfers,
-        "night_departure": is_night(t), "baggage": t.baggage, "seats_left": t.seats_left,
+        "night": is_night(t), "baggage": t.baggage, "seats_left": t.seats_left,
         "price_adult": t.price, "price_total": ticket_total(t, party),
     }
 
@@ -249,6 +261,7 @@ def variant_view(v: Variant, params: TripParams, party: Party) -> dict[str, Any]
             "id": v.tour.id, "title": v.tour.title, "night_flight": v.tour.night_flight, "price_total": v.total,
         }
     else:
+        view["hotel"]["check_in"] = check_in_date(v.outbound).isoformat()
         view["outbound"] = ticket_view(v.outbound, party)
         view["return"] = ticket_view(v.back, party)
     return view

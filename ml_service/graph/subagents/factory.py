@@ -7,11 +7,12 @@ from langchain_core.runnables import RunnableConfig
 
 from ml_service.core.logging import get_logger
 from ml_service.graph.prompting import format_context, format_history, today_line, turn_envelope
-from ml_service.graph.state import Domain, GraphState, SubAgentOutput
+from ml_service.graph.requirements import required_params
+from ml_service.graph.state import Domain, GraphState, SubAgentOutput, ToolResult
 from ml_service.graph.subagents.base import run_subagent_loop
 from ml_service.graph.subagents.prompts import COMMON, DOMAIN_PROMPTS, PLANNER_UPDATE
 from ml_service.llm.gateway import LLMGateway
-from ml_service.tools.domains import allowed_tools
+from ml_service.tools.domains import WRITE_TOOLS, allowed_tools
 
 log = get_logger("subagent")
 
@@ -44,6 +45,29 @@ def fill_priority(state: GraphState, tool: str, args: dict[str, Any]) -> None:
         args["priority"] = "comfort"
 
 
+def fill_requirements(state: GraphState, tool: str, args: dict[str, Any]) -> None:
+    """Добавить в вызов явные требования, которые модель забыла передать."""
+    if tool not in ("trip_plan_create", "trip_plan_options", "trip_plan_update"):
+        return
+    for name, value in required_params(state, args, update=tool == "trip_plan_update").items():
+        if args.get(name) is None:
+            log.info("requirement_filled", tool=tool, param=name, value=value)
+            args[name] = value
+
+
+def unsaved_requirements(state: GraphState, results: list[ToolResult]) -> str | None:
+    """«Поедем на поезде», когда в плане и так поезд: без записи условие потеряется при следующем изменении."""
+    if not (state.get("context") or {}).get("trip") or any(r["op"] in WRITE_TOOLS for r in results):
+        return None
+    missing = required_params(state, {}, update=True)
+    if not missing:
+        return None
+    return (
+        f"Условие пользователя ещё не сохранено в поездке: {missing}. Даже если план ему уже соответствует, вызови "
+        "trip_plan_update с этими параметрами, иначе при следующем изменении оно потеряется."
+    )
+
+
 def make_subagent_node(domain: Domain, gateway: LLMGateway):
     async def node(state: GraphState, config: RunnableConfig) -> dict[str, Any]:
         operation = state["routes"][domain]
@@ -61,6 +85,7 @@ def make_subagent_node(domain: Domain, gateway: LLMGateway):
         common = COMMON.replace("{today}", today_line(config)).replace("{context}", format_context(state.get("context")))
 
         def precheck(tool: str, args: dict[str, Any]) -> str | None:
+            fill_requirements(state, tool, args)
             fill_priority(state, tool, args)
             return origin_problem(state, tool, args)
 
@@ -68,6 +93,8 @@ def make_subagent_node(domain: Domain, gateway: LLMGateway):
             domain=domain, operation=operation, gateway=gateway, tools=tools, system_prompt=f"{prompt}\n{common}",
             user_prompt=turn_envelope(state), config=config,
             precheck=precheck,
+            on_finish=(lambda results: unsaved_requirements(state, results))
+            if domain == "planner" and operation == "update" else None,
         )
         log.info("subagent_completed", domain=domain, operation=operation, ok=output["ok"], error=output["error"])
         return {"subagent_outputs": {domain: output}}

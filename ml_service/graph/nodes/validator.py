@@ -73,7 +73,18 @@ def validate(state: GraphState) -> list[str]:
         reasons.append("stale_plan")
     if any(s in ("отказ", "ошибка") for s in statuses) and not _REFUSAL_RE.search(answer):
         reasons.append("missing_refusal")
+    if (minimum := _refused_minimum(state)) and minimum not in _prices(answer):
+        reasons.append("missing_minimum")
     return reasons
+
+
+def _refused_minimum(state: GraphState) -> int | None:
+    """Самый дешёвый возможный вариант из отказа по бюджету: без него непонятно, на что соглашаться."""
+    for output in (state.get("subagent_outputs") or {}).values():
+        results = output.get("results") or []
+        if results and status_of(output) == "отказ" and not results[-1]["ok"]:
+            return (results[-1].get("data") or {}).get("cheapest_total")
+    return None
 
 
 async def validator(state: GraphState) -> dict[str, Any]:

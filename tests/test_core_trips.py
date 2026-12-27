@@ -1,7 +1,7 @@
 """Планирование и перепланирование на реальной (временной) БД."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 from conftest import START, TODAY
@@ -12,6 +12,7 @@ from core_service.db import Ticket, Traveler, Trip
 from core_service.schemas import BusinessError
 from core_service.seed import ensure_catalog
 from core_service.services import travelers, trips
+from core_service.services.optimizer import is_night, stay_nights
 
 USER = 1
 BASE = {
@@ -50,14 +51,16 @@ async def test_hotel_is_paid_from_arrival_not_departure(sessions):
     arrive = datetime.strptime(plan["outbound"]["arrive_at"], "%d.%m.%Y %H:%M").date()
     assert arrive > START  # ночь в поезде
     hotel = plan["hotel"]
-    assert hotel["nights"] == (START + timedelta(days=5) - arrive).days
+    check_in = date.fromisoformat(hotel["check_in"])
+    assert START < check_in <= arrive
+    assert hotel["nights"] == (START + timedelta(days=5) - check_in).days
     assert hotel["price_total"] == hotel["price_per_night"] * hotel["nights"] * hotel["rooms"]
 
 
 async def test_constraints_are_respected(sessions):
     plan = (await make(sessions, direct_only=True, no_night=True, baggage=True, hotel_min_stars=4))["trip"]["plan"]
     for leg in (plan["outbound"], plan["return"]):
-        assert leg["transfers"] == 0 and leg["baggage"] and not leg["night_departure"]
+        assert leg["transfers"] == 0 and leg["baggage"] and not leg["night"]
     assert plan["hotel"]["stars"] >= 4
 
 
@@ -216,3 +219,84 @@ async def test_catalog_extends_without_duplicates(sessions):
     new_count, last = await stats()
     assert new_count > count
     assert last.date() == (datetime.combine(TODAY, datetime.min.time()) + timedelta(days=42)).date()
+
+
+def ticket(depart, arrive, transport="avia"):
+    return Ticket(depart_at=datetime(2026, 3, *depart), arrive_at=datetime(2026, 3, *arrive), transport=transport)
+
+
+@pytest.mark.parametrize(("item", "night"), [
+    (ticket((5, 3), (5, 5)), True),
+    (ticket((5, 21), (6, 0)), True),
+    (ticket((5, 22), (6, 8)), True),  # перелёт через всю ночь
+    (ticket((5, 13), (6, 1), "train"), True),
+    (ticket((5, 16), (6, 12), "train"), False),  # в поезде ночью спят
+    (ticket((5, 12), (5, 15)), False),
+])
+def test_night_counts_arrival_too(item, night):
+    assert is_night(item) is night
+
+
+def test_night_arrival_needs_hotel_from_previous_day():
+    back = ticket((9, 17), (9, 20))
+    assert stay_nights(ticket((6, 13), (7, 1), "train"), back) == 3
+    assert stay_nights(ticket((6, 20), (7, 8), "train"), back) == 2
+
+
+async def test_pinned_hotel_survives_next_changes(sessions):
+    hotel = (await make(sessions, priority="comfort"))["trip"]["plan"]["hotel"]["id"]
+    await change(sessions, {"priority": "cheap"}, keep=["hotel"])
+    shifted = (await change(sessions, {"date_from": START + timedelta(days=3)}))["trip"]
+    assert shifted["plan"]["hotel"]["id"] == hotel and shifted["params"]["pinned"] == ["hotel"]
+    async with sessions.begin() as db:
+        free = (await trips.update(db, USER, None, {}, [], TODAY, ["hotel"]))["trip"]
+    assert free["plan"]["hotel"]["id"] != hotel and free["params"]["pinned"] == []
+
+
+async def test_new_hotel_requirements_release_the_pin(sessions):
+    await make(sessions, priority="cheap")
+    await change(sessions, {}, keep=["hotel"])
+    result = await change(sessions, {"hotel_min_stars": 5})
+    assert result["trip"]["plan"]["hotel"]["stars"] == 5 and result["trip"]["params"]["pinned"] == []
+    assert "PIN_RELEASED" in [n["code"] for n in result["notices"]]
+
+
+async def test_pin_without_other_changes_keeps_plan(sessions):
+    before = (await make(sessions))["trip"]
+    after = (await change(sessions, {}, keep=["hotel"]))["trip"]
+    assert after["plan"] == before["plan"] and after["params"]["pinned"] == ["hotel"]
+    for keep in (["hotel"], []):
+        with pytest.raises(BusinessError) as err:
+            await change(sessions, {}, keep=keep)
+        assert err.value.code == "NOTHING_TO_CHANGE"
+    async with sessions.begin() as db:
+        assert (await trips.rollback(db, USER, None))["trip"]["params"]["pinned"] == []
+
+
+async def test_refusal_suggests_releasing_the_pin(sessions):
+    await make(sessions, priority="comfort")
+    async with sessions() as db:
+        cheapest = (await trips.options(db, USER, BASE | {"priority": "cheap"}, TODAY))["options"][0]["total"]
+    with pytest.raises(BusinessError, match="не закреплять: отель"):
+        await change(sessions, {"budget": cheapest}, keep=["hotel"])
+
+
+async def test_companion_without_profile_still_travels(sessions):
+    before = (await make(sessions, adults=2))["trip"]
+    async with sessions() as db:
+        anna = await db.scalar(select(Traveler.id).where(Traveler.name == "Анна"))
+    result = await change(sessions, {"traveler_ids": [anna]})
+    assert [n["code"] for n in result["notices"]] == ["GUESTS_KEPT"]
+    assert result["trip"]["plan"]["party"]["adults"] == 2 and result["trip"]["plan"]["total"] == before["plan"]["total"]
+    assert result["trip"]["travelers"] == ["Анна", "ещё 1 без профиля"]
+    kept = (await change(sessions, {"date_from": START + timedelta(days=1)}))["trip"]
+    assert kept["plan"]["party"]["adults"] == 2
+    alone = (await change(sessions, {"traveler_ids": [anna]}))["trip"]  # состав назван уже по профилям
+    assert alone["plan"]["party"]["adults"] == 1 and alone["travelers"] == ["Анна"]
+
+
+async def test_refusal_names_dates_that_work(sessions):
+    with pytest.raises(BusinessError) as err:
+        await make(sessions, hotel_min_stars=5, budget=70_000)
+    shift = [s for s in err.value.extra["suggestions"] if "сдвинуть даты" in s["change"]]
+    assert all("2026 — " in s["change"] for s in shift)

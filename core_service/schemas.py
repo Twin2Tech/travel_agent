@@ -31,6 +31,7 @@ class TripParams(BaseModel):
     # Используются, только когда состав задан числом, без профилей путешественников.
     adults: int = 0
     children: int = 0
+    guests: int = 0  # взрослые без профиля, которые едут вместе с traveler_ids
     priority: Priority = "balanced"
     flex_days: int = 0
     transport: Transport = "any"
@@ -42,6 +43,7 @@ class TripParams(BaseModel):
     hotel_max_center_km: float = 0  # 0 — без ограничения
     meal: Meal = "none"  # минимальный уровень питания
     amenities: list[Amenity] = Field(default_factory=list)
+    pinned: list[ItemKind] = Field(default_factory=list)  # «отель оставь»: действует и при следующих изменениях
 
     @property
     def nights(self) -> int:

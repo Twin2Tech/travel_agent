@@ -44,7 +44,9 @@ PriorityArg = Annotated[
 Flex = Annotated[int | None, Field(description="На сколько дней можно сдвинуть даты, от 0 до 3")]
 TransportArg = Annotated[Transport | None, Field(description="avia — самолёт, train — поезд, any — любой")]
 Direct = Annotated[bool | None, Field(description="true — только без пересадок")]
-NoNight = Annotated[bool | None, Field(description="true — без вылета с 00:00 до 06:00")]
+NoNight = Annotated[
+    bool | None, Field(description="true — без отправления и прибытия с 00:00 до 06:00 и без перелётов через ночь")
+]
 Baggage = Annotated[bool | None, Field(description="true — багаж должен входить в цену")]
 Stars = Annotated[int | None, Field(description="Минимум звёзд отеля, 1–5; 0 снимает ограничение")]
 Rating = Annotated[float | None, Field(description="Минимальный рейтинг отеля, 0–10; 0 снимает ограничение")]
@@ -366,15 +368,19 @@ def build_mcp(get_sessions: Callable[[], Sessions]) -> FastMCP:
         children: Children = None,
         keep: Annotated[
             list[ItemKind] | None,
-            Field(description="Что пользователь просит не менять: outbound — билет туда, return — обратно, hotel — отель"),
+            Field(description="Что пользователь просит не менять: outbound — билет туда, return — обратно, hotel — отель. "
+                              "Закрепление запоминается и действует при следующих изменениях"),
+        ] = None,
+        release: Annotated[
+            list[ItemKind] | None, Field(description="Что из закреплённого пользователь снова разрешил менять")
         ] = None,
     ) -> dict[str, Any]:
         """Изменить условия поездки и перепланировать её. Передавай только то, что меняется."""
-        patch = _given(locals(), skip={"trip_id", "keep", "remove_budget"})
+        patch = _given(locals(), skip={"trip_id", "keep", "release", "remove_budget"})
         if remove_budget:
             patch["budget"] = None
         return await write(
-            ctx, lambda db, user_id, today: trips.update(db, user_id, trip_id, patch, keep or [], today)
+            ctx, lambda db, user_id, today: trips.update(db, user_id, trip_id, patch, keep or [], today, release or [])
         )
 
     @mcp.tool()

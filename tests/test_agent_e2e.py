@@ -286,3 +286,40 @@ async def test_repeated_refused_call_stops_the_loop(chat):
     body = (await (await chat(gateway))("Из Москвы в Сочи за 5000")).json()
     assert len(gateway.calls["subagent:planner"]) == 2
     assert body["text"].count("не укладывается ни один вариант") == 1
+
+
+async def test_forgotten_preference_gets_into_new_plan(chat):
+    gateway = FakeGateway({
+        "classifier": [intents("travelers_update", "trip_create")],
+        "subagent:travelers": [
+            tool_call("traveler_create", name="Оля", relation="жена", comments=["Не переносит ночные рейсы"]), "Добавила.",
+        ],
+        "subagent:planner": [tool_call("trip_plan_create", **plan_args()), "Готово."],
+    })
+    body = (await (await chat(gateway))("Едет Оля, она не переносит ночные рейсы. Из Москвы в Сочи")).json()
+    assert body["widgets"][0]["trip"]["params"]["no_night"] is True
+
+
+async def test_condition_is_saved_even_if_plan_already_fits(chat):
+    gateway = FakeGateway({
+        "classifier": [intents("trip_create"), intents("trip_query")],  # модель приняла условие за вопрос
+        "subagent:planner": [
+            tool_call("trip_plan_create", **plan_args(adults=2)), "Готово.",
+            "В плане и так поезд.", tool_call("trip_plan_update", transport="train"), "Сохранил.",
+        ],
+    })
+    send = await chat(gateway)
+    await send("Из Москвы в Сочи вдвоём")
+    body = (await send("Мы поедем на поезде")).json()
+    assert body["widgets"][0]["trip"]["params"]["transport"] == "train"
+
+
+async def test_refusal_without_minimum_is_replaced_by_facts(chat):
+    gateway = FakeGateway({
+        "classifier": [intents("trip_create")],
+        "subagent:planner": [tool_call("trip_plan_create", **plan_args(adults=2, budget=5000)), "Не вышло."],
+        "aggregator": ["К сожалению, в 5 000 ₽ уложиться не получилось."] * 2,
+    })
+    body = (await (await chat(gateway))("Из Москвы в Сочи за 5000")).json()
+    assert "самый дешёвый под эти условия стоит" in body["text"]
+    assert "самого дешёвого" in gateway.calls["aggregator"][1]["messages"][1].content

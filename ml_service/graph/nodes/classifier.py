@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from ml_service.core.logging import get_logger
 from ml_service.graph.prompting import format_history
+from ml_service.graph.requirements import required_params
 from ml_service.graph.state import GraphState, Intent, intents_to_routes
 from ml_service.llm.gateway import LLMGateway
 
@@ -56,6 +57,7 @@ _PROMPT = """# Роль
 - «А если бюджет 100 тысяч?» при готовом плане -> trip_update
 - «Сдвинь на неделю и убери пересадки» -> trip_update
 - «Верни предыдущий вариант» -> trip_update
+- «Мы поедем на поезде» при готовом плане -> trip_update, даже если в плане уже поезд
 - «Сколько стоят билеты в Стамбул 5 мая?» -> ticket_search
 - «Я Пётр, не ем мясо. Подбери поездку в Казань с 3 по 5 мая» -> travelers_update, trip_create
 - «Какие экскурсии есть в Калининграде и что взять с собой?» -> tour_search, travel_advice
@@ -93,6 +95,9 @@ def make_classifier_node(gateway: LLMGateway):
         found = parsed.intents if trip == "есть" else [
             "trip_create" if intent == "trip_update" else intent for intent in parsed.intents
         ]
+        # «Мы поедем на поезде» при плане с поездом модель принимает за вопрос, и условие не сохраняется.
+        if trip == "есть" and "trip_query" in found and required_params(state, {}, update=True):
+            found = ["trip_update" if intent == "trip_query" else intent for intent in found]
         intents = list(dict.fromkeys(found))
         routes = intents_to_routes(intents)
         log.info("classifier_resolved", intents=intents, routes=routes)
