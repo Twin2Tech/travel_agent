@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
+import os
 import socket
 import statistics
 import tempfile
@@ -17,6 +19,8 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
+from langchain_core.language_models import BaseChatModel
+from langchain_gigachat import GigaChat
 
 from core_service.config import CoreSettings
 from core_service.db import init_db, make_engine
@@ -30,6 +34,8 @@ from ml_service.tools.domains import WRITE_TOOLS
 from ml_service.tools.mcp_client import call_tool, load_tools
 
 CASES = Path(__file__).with_name("cases.json")
+GIGA4_BASE_URL = "https://gigachat.ift.sberdevices.ru/v1"
+GIGA4_MODEL = "GigaChat-4-708B-A41B"
 
 
 class CountingGateway(LLMGateway):
@@ -40,6 +46,42 @@ class CountingGateway(LLMGateway):
     async def invoke(self, runnable: Any, messages: Any, config: Any = None) -> Any:
         self.calls += 1
         return await super().invoke(runnable, messages, config)
+
+
+def _env_file_value(key: str) -> str:
+    path = Path(".env")
+    if not path.exists():
+        return ""
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith(f"{key}="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
+def _giga4_userpass() -> tuple[str, str]:
+    raw = (os.environ.get("GIGACHAT4_CREDENTIALS") or _env_file_value("GIGACHAT4_CREDENTIALS")).strip()
+    if not raw:
+        raise RuntimeError("Нет ключа GigaChat 4: задайте GIGACHAT4_CREDENTIALS")
+    decoded = raw if ":" in raw else base64.b64decode(raw).decode()
+    user, password = decoded.split(":", 1)
+    return user, password
+
+
+class Giga4Gateway(CountingGateway):
+    """Эвал на IFT: логин/пароль и /v1/token, без корпоративного OAuth GigaChat-2-Max."""
+
+    def __init__(self, settings: Settings) -> None:
+        super().__init__(settings)
+        self._giga4_user, self._giga4_password = _giga4_userpass()
+
+    def _build(self, model: str, temperature: float) -> BaseChatModel:
+        s = self._settings
+        optional = {"ca_bundle_file": s.gigachat_ca_bundle_file}
+        return GigaChat(
+            user=self._giga4_user, password=self._giga4_password, base_url=s.gigachat_base_url or GIGA4_BASE_URL,
+            model=model, temperature=temperature, verify_ssl_certs=s.gigachat_verify_ssl,
+            timeout=s.gigachat_timeout_seconds, **{k: v for k, v in optional.items() if v},
+        )
 
 
 def load_cases(path: Path = CASES) -> list[dict[str, Any]]:
@@ -165,6 +207,7 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--only", default="", help="id диалогов через запятую")
     parser.add_argument("--out", default="evals/report.json")
+    parser.add_argument("--giga4", action="store_true", help="GigaChat-4 на IFT, отчёт по умолчанию в evals/report_giga4.json")
     args = parser.parse_args()
     cases = load_cases()
     if args.only:
@@ -172,9 +215,22 @@ def main() -> None:
     if args.limit:
         cases = cases[: args.limit]
     settings = Settings(log_level="WARNING")
-    report = asyncio.run(run(cases, settings, CountingGateway(settings)))
+    gateway: CountingGateway
+    out = args.out
+    if args.giga4:
+        if Path(out).resolve() == Path("evals/report.json").resolve():
+            out = "evals/report_giga4.json"
+        settings = settings.model_copy(update={
+            "gigachat_model": GIGA4_MODEL, "gigachat_base_url": GIGA4_BASE_URL,
+            "gigachat_auth_url": "", "gigachat_max_concurrent": 1,
+        })
+        gateway = Giga4Gateway(settings)
+        print(f"LLM model={settings.gigachat_model} base_url={settings.gigachat_base_url}", flush=True)
+    else:
+        gateway = CountingGateway(settings)
+    report = asyncio.run(run(cases, settings, gateway))
     result = {"summary": summary(report), "cases": report}
-    Path(args.out).write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
+    Path(out).write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
     print(json.dumps(result["summary"], ensure_ascii=False))
 
 

@@ -27,6 +27,8 @@ uv run python run.py
 
 Оценка качества на реальном GigaChat (46 контрольных диалогов из `evals/cases.json`): `uv run python -m evals.run`.
 Отчёт с долей успешных диалогов, числом вызовов LLM и задержкой сохраняется в `evals/report.json`.
+Тот же набор на ГигаЧат 4: задайте `GIGACHAT4_CREDENTIALS` и запустите `uv run python -m evals.run --giga4`.
+Отчёт этого прогона пишется в `evals/report_giga4.json`.
 
 Презентация: `docs/presentation/travel_agent.pptx`. Текст для двух докладчиков: `docs/presentation/speech.md`. Разбор одного запроса в логах и Langfuse: `docs/presentation/trace_demo.md`.
 
