@@ -43,6 +43,7 @@ class TripParams(BaseModel):
     hotel_max_center_km: float = 0  # 0 — без ограничения
     meal: Meal = "none"  # минимальный уровень питания
     amenities: list[Amenity] = Field(default_factory=list)
+    preferred_amenities: list[Amenity] = Field(default_factory=list)  # желательно, но не обязательно
     pinned: list[ItemKind] = Field(default_factory=list)  # «отель оставь»: действует и при следующих изменениях
 
     @property

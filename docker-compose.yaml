@@ -17,6 +17,9 @@ services:
   core-service:
     build: .
     command: uvicorn core_service.main:create_app --factory --host 0.0.0.0 --port 8100
+    env_file:
+      - path: .env
+        required: false
     environment:
       CORE_DATABASE_URL: postgresql+asyncpg://travel:travel@db:5432/travel
     depends_on:
@@ -25,6 +28,17 @@ services:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8100/healthz', timeout=2)"]
       interval: 5s
       retries: 20
+
+  research-service:
+    build: .
+    command: uvicorn research_service.main:create_app --factory --host 0.0.0.0 --port 8200
+    env_file:
+      - path: .env
+        required: false
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8200/healthz', timeout=2)"]
+      interval: 5s
+      retries: 10
 
   ml-service:
     build: .
@@ -35,11 +49,13 @@ services:
     environment:
       LOG_JSON: "true"
       MCP_BASE_URL: http://core-service:8100/mcp/
+      RESEARCH_MCP_URL: http://research-service:8200/mcp/
       HISTORY_DATABASE_URL: postgresql+asyncpg://travel:travel@db:5432/travel
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
       core-service: { condition: service_healthy }
+      research-service: { condition: service_healthy }
 
 volumes:
   pg:

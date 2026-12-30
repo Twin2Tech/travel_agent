@@ -10,9 +10,9 @@ from ml_service.graph.prompting import format_context, format_history, today_lin
 from ml_service.graph.requirements import required_params
 from ml_service.graph.state import Domain, GraphState, SubAgentOutput, ToolResult
 from ml_service.graph.subagents.base import run_subagent_loop
-from ml_service.graph.subagents.prompts import COMMON, DOMAIN_PROMPTS, PLANNER_UPDATE
+from ml_service.graph.subagents.prompts import ADVISOR_RESEARCH, COMMON, DOMAIN_PROMPTS, PLANNER_PREVIEW, PLANNER_UPDATE
 from ml_service.llm.gateway import LLMGateway
-from ml_service.tools.domains import WRITE_TOOLS, allowed_tools
+from ml_service.tools.domains import REVISIONED_TOOLS, WRITE_TOOLS, allowed_tools
 
 log = get_logger("subagent")
 
@@ -36,7 +36,7 @@ def origin_problem(state: GraphState, tool: str, args: dict[str, Any]) -> str | 
 
 def fill_priority(state: GraphState, tool: str, args: dict[str, Any]) -> None:
     """«Отель оставь, билеты подешевле»: модель часто передаёт только keep, а такой вызов ничего не меняет."""
-    if tool != "trip_plan_update" or not args.get("keep") or args.keys() - {"keep", "trip_id"}:
+    if tool not in ("trip_plan_update", "trip_preview") or not args.get("keep") or args.keys() - {"keep", "trip_id"}:
         return
     text = (state.get("user_text") or "").lower()
     if any(word in text for word in ("дешев", "эконом")):
@@ -47,9 +47,10 @@ def fill_priority(state: GraphState, tool: str, args: dict[str, Any]) -> None:
 
 def fill_requirements(state: GraphState, tool: str, args: dict[str, Any]) -> None:
     """Добавить в вызов явные требования, которые модель забыла передать."""
-    if tool not in ("trip_plan_create", "trip_plan_options", "trip_plan_update"):
+    if tool not in ("trip_plan_create", "trip_plan_options", "trip_plan_update", "trip_preview"):
         return
-    for name, value in required_params(state, args, update=tool == "trip_plan_update").items():
+    update = tool in ("trip_plan_update", "trip_preview")
+    for name, value in required_params(state, args, update=update).items():
         if args.get(name) is None:
             log.info("requirement_filled", tool=tool, param=name, value=value)
             args[name] = value
@@ -74,25 +75,40 @@ def make_subagent_node(domain: Domain, gateway: LLMGateway):
         available = config["configurable"]["tools"]
         names = allowed_tools(domain, operation)
         tools = [available[name] for name in names if name in available]
-        if names and not tools:
+        if names and not tools and domain != "advisor":
             output = SubAgentOutput(domain=domain, operation=operation, results=[], ok=False, error="no_tools")
             return {"subagent_outputs": {domain: output}}
 
         prompt = DOMAIN_PROMPTS[domain]
         if domain == "planner" and operation in ("update", "mixed"):
             prompt += PLANNER_UPDATE
+        if domain == "planner" and operation == "preview":
+            prompt += PLANNER_PREVIEW
+        if domain == "advisor" and tools:
+            prompt += ADVISOR_RESEARCH
+        trip = (state.get("context") or {}).get("trip")
+        seen = {"revision": trip["revision"] if trip else None}
+
+        def track(result: ToolResult) -> None:
+            changed = (result.get("data") or {}).get("trip")
+            if trip and result["ok"] and changed and changed["id"] == trip["id"]:
+                seen["revision"] = changed["revision"]
         # replace, а не format: в данных пользователя могут встретиться фигурные скобки.
         common = COMMON.replace("{today}", today_line(config)).replace("{context}", format_context(state.get("context")))
 
         def precheck(tool: str, args: dict[str, Any]) -> str | None:
             fill_requirements(state, tool, args)
             fill_priority(state, tool, args)
+            if tool in REVISIONED_TOOLS:
+                args.pop("expected_revision", None)
+                if trip and args.get("trip_id") in (None, trip["id"]):
+                    args["expected_revision"] = seen["revision"]
             return origin_problem(state, tool, args)
 
         output = await run_subagent_loop(
             domain=domain, operation=operation, gateway=gateway, tools=tools, system_prompt=f"{prompt}\n{common}",
             user_prompt=turn_envelope(state), config=config,
-            precheck=precheck,
+            precheck=precheck, on_result=track,
             on_finish=(lambda results: unsaved_requirements(state, results))
             if domain == "planner" and operation == "update" else None,
         )

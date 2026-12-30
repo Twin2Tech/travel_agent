@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from ml_service.core.logging import get_logger
 from ml_service.graph.prompting import format_history
-from ml_service.graph.requirements import required_params
+from ml_service.graph.requirements import is_hypothetical, required_params
 from ml_service.graph.state import GraphState, Intent, intents_to_routes
 from ml_service.llm.gateway import LLMGateway
 
@@ -32,6 +32,8 @@ _PROMPT = """# Роль
   а также ответ на уточняющий вопрос ассистента при планировании новой поездки.
 - trip_update: изменить уже спланированную поездку: даты, бюджет, состав, направление, требования к билетам
   или отелю, «подешевле», «покомфортнее», «возьми второй отель», «верни как было».
+- trip_preview: гипотетический вопрос об изменении готовой поездки без просьбы менять её («а если…»,
+  «что будет, если…», «покажи, но не меняй»).
 - trip_query: показать сохранённый план или список поездок, вопрос по его содержанию.
 - trip_delete: удалить сохранённую поездку.
 - ticket_search: только найти билеты или узнать их цены, без планирования.
@@ -54,7 +56,8 @@ _PROMPT = """# Роль
 - «Хотим в Сочи с 10 по 17 июня, бюджет 150 тысяч» -> trip_create
 - «Добавь мою маму, ей 62, не любит самолёты» -> travelers_update
 - «Со мной едет мама, она не ест мясо. Спланируй Казань на выходные» -> travelers_update, trip_create
-- «А если бюджет 100 тысяч?» при готовом плане -> trip_update
+- «А если бюджет 100 тысяч?» при готовом плане -> trip_preview
+- «Давай, применяй этот вариант» после предпросмотра -> trip_update
 - «Сдвинь на неделю и убери пересадки» -> trip_update
 - «Верни предыдущий вариант» -> trip_update
 - «Мы поедем на поезде» при готовом плане -> trip_update, даже если в плане уже поезд
@@ -93,11 +96,13 @@ def make_classifier_node(gateway: LLMGateway):
         )
         # Менять нечего, если поездки нет: «из Москвы, с 5 по 7» — это ещё сбор данных для нового плана.
         found = parsed.intents if trip == "есть" else [
-            "trip_create" if intent == "trip_update" else intent for intent in parsed.intents
+            "trip_create" if intent in ("trip_update", "trip_preview") else intent for intent in parsed.intents
         ]
         # «Мы поедем на поезде» при плане с поездом модель принимает за вопрос, и условие не сохраняется.
         if trip == "есть" and "trip_query" in found and required_params(state, {}, update=True):
             found = ["trip_update" if intent == "trip_query" else intent for intent in found]
+        if trip == "есть" and is_hypothetical(state["user_text"]):
+            found = ["trip_preview" if intent in ("trip_update", "trip_query") else intent for intent in found]
         intents = list(dict.fromkeys(found))
         routes = intents_to_routes(intents)
         log.info("classifier_resolved", intents=intents, routes=routes)

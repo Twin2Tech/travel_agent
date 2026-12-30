@@ -6,14 +6,17 @@
 """
 from __future__ import annotations
 
-from datetime import date, timedelta
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from pydantic import ValidationError
+from sqlalchemy import delete as sql_delete
 from sqlalchemy import select
+from sqlalchemy import update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core_service.db import Traveler, Trip, TripRevision
+from core_service.db import Traveler, Trip, TripPreview, TripRevision, utcnow
 from core_service.schemas import BusinessError, ItemKind, Party, TripParams, notice, rub
 from core_service.services import optimizer as opt
 from core_service.services import travelers as travelers_service
@@ -21,6 +24,7 @@ from core_service.services.catalog import load_candidates, require_city
 
 MAX_NIGHTS = 30
 ALTERNATIVES = 2
+PREVIEW_TTL = timedelta(hours=2)
 
 _KIND_RU = {"outbound": "билет туда", "return": "билет обратно", "hotel": "отель"}
 _PARAM_RU = {
@@ -29,7 +33,7 @@ _PARAM_RU = {
     "priority": "приоритет", "flex_days": "гибкость дат", "transport": "транспорт", "direct_only": "только без пересадок",
     "no_night": "без ночных рейсов", "baggage": "багаж включён", "hotel_min_stars": "минимум звёзд",
     "hotel_min_rating": "минимальный рейтинг", "hotel_max_center_km": "до центра, км", "meal": "питание",
-    "amenities": "удобства", "pinned": "закреплено", "guests": "без профиля",
+    "amenities": "удобства", "preferred_amenities": "желательные удобства", "pinned": "закреплено", "guests": "без профиля",
 }
 # Новые требования к позиции снимают её прежнее закрепление: иначе они ни на что не повлияют.
 _HOTEL_PARAMS = ("hotel_min_stars", "hotel_min_rating", "hotel_max_center_km", "meal", "amenities")
@@ -77,15 +81,101 @@ async def create(db: AsyncSession, user_id: int, raw: dict[str, Any], today: dat
     }
 
 
+def check_revision(trip: Trip, expected: int | None) -> None:
+    if expected is not None and trip.revision != expected:
+        raise BusinessError(
+            "STALE_REVISION", "План уже изменился после того, как вы его видели. Посмотрите актуальную версию и повторите."
+        )
+
+
 async def update(
     db: AsyncSession, user_id: int, trip_id: int | None, patch: dict[str, Any], keep: list[ItemKind], today: date,
-    release: list[ItemKind] | None = None,
+    release: list[ItemKind] | None = None, expected_revision: int | None = None,
 ) -> dict[str, Any]:
     """`keep` закрепляет позиции и для следующих изменений, `release` снимает закрепление."""
     trip = await get(db, user_id, trip_id)
+    check_revision(trip, expected_revision)
     old = TripParams.model_validate(trip.params)
     if not patch and not set(release or []) & set(old.pinned):
         return await _pin_only(db, trip, old, keep)
+    change = await _prepare(db, user_id, trip, old, patch, keep, today, release)
+    return await _apply(db, trip, change.params, change.variants, change.party, change.notices)
+
+
+async def preview(
+    db: AsyncSession, user_id: int, trip_id: int | None, patch: dict[str, Any], keep: list[ItemKind], today: date,
+    release: list[ItemKind] | None = None,
+) -> dict[str, Any]:
+    """Показать, что будет после изменения, не трогая поездку."""
+    trip = await get(db, user_id, trip_id)
+    old = TripParams.model_validate(trip.params)
+    if not patch and not set(release or []) & set(old.pinned):
+        raise BusinessError("NOTHING_TO_CHANGE", "Не указано, что изменить в поездке.")
+    change = await _prepare(db, user_id, trip, old, patch, keep, today, release)
+    params = change.params.model_dump(mode="json")
+    options = [opt.variant_view(v, change.params, change.party) for v in opt.distinct_by_hotel(change.variants, 3)]
+    await db.execute(sql_delete(TripPreview).where(TripPreview.trip_id == trip.id))
+    row = TripPreview(
+        user_id=user_id, trip_id=trip.id, base_revision=trip.revision, base_updated_at=_stamp(trip.updated_at),
+        params=params, options=options,
+    )
+    db.add(row)
+    await db.flush()
+    return {
+        "preview": {
+            "id": row.id, "trip_id": trip.id, "base_revision": trip.revision,
+            "options": [
+                {"number": n, "plan": plan, "changes": diff(trip.params, trip.plan, params, plan)}
+                for n, plan in enumerate(options, start=1)
+            ],
+        },
+        "notices": change.notices,
+    }
+
+
+async def apply_preview(db: AsyncSession, user_id: int, preview_id: int, option: int, today: date) -> dict[str, Any]:
+    """Применить выбранный вариант предпросмотра, если поездка и цена с тех пор не изменились."""
+    row = await db.scalar(select(TripPreview).where(TripPreview.id == preview_id, TripPreview.user_id == user_id))
+    if row is None:
+        raise BusinessError("PREVIEW_NOT_FOUND", "Этот предпросмотр не найден или устарел. Запросите его заново.")
+    if not 1 <= option <= len(row.options):
+        raise BusinessError("BAD_OPTION", f"В предпросмотре варианты с 1 по {len(row.options)}.")
+    trip = await get(db, user_id, row.trip_id)
+    if trip.revision != row.base_revision or _stamp(trip.updated_at) != row.base_updated_at:
+        raise BusinessError("STALE_REVISION", "План изменился после предпросмотра. Запросите предпросмотр заново.")
+    if utcnow() - _aware(row.created_at) > PREVIEW_TTL:
+        raise BusinessError("PREVIEW_EXPIRED", "Предпросмотр устарел. Запросите его заново.")
+    chosen = row.options[option - 1]
+    params = TripParams.model_validate(row.params)
+    party, ids = await _party(db, user_id, params)
+    if party.model_dump() != chosen["party"] or ids != params.traveler_ids:
+        raise BusinessError("PREVIEW_EXPIRED", "Состав группы изменился после предпросмотра. Запросите его заново.")
+    locked = {k: ref for k, ref in chosen["refs"].items() if k != "tour" and ref is not None}
+    variants = await _variants(db, params, party, today, locked=locked)
+    same = [v for v in variants if v.refs() == chosen["refs"] and v.date_from.isoformat() == chosen["date_from"]]
+    if not same:
+        raise BusinessError("OFFER_GONE", "Выбранный вариант больше недоступен. План не изменён.")
+    if same[0].total != chosen["total"]:
+        raise BusinessError(
+            "PRICE_CHANGED",
+            f"Цена варианта изменилась: было {rub(chosen['total'])}, стало {rub(same[0].total)}. План не изменён.",
+        )
+    await db.delete(row)
+    return await _apply(db, trip, params, same[:1], party, [])
+
+
+@dataclass
+class _Change:
+    params: TripParams
+    party: Party
+    variants: list[opt.Variant]
+    notices: list[dict[str, str]]
+
+
+async def _prepare(
+    db: AsyncSession, user_id: int, trip: Trip, old: TripParams, patch: dict[str, Any], keep: list[ItemKind],
+    today: date, release: list[ItemKind] | None,
+) -> _Change:
     notices: list[dict[str, str]] = []
     pinned = [kind for kind in _KIND_RU if kind in keep or (kind in old.pinned and kind not in (release or []))]
     for kind in [k for k in pinned if k not in keep]:
@@ -127,7 +217,29 @@ async def update(
     params.pinned = list(locked)
     notices += lock_notices
     variants = await _feasible(db, params, party, today, locked=locked, current=trip.plan["refs"])
-    return await _apply(db, trip, params, variants, party, notices)
+    _check_pin_conflicts(variants[0], params, party, patch, keep, locked)
+    return _Change(params, party, variants, notices)
+
+
+def _check_pin_conflicts(
+    variant: opt.Variant, params: TripParams, party: Party, patch: dict[str, Any], keep: list[ItemKind],
+    locked: dict[str, int],
+) -> None:
+    """«Отель оставь и сделай 5 звёзд»: если закреплённая позиция не отвечает новому требованию, отказываем."""
+    for kind in keep:
+        if kind not in locked or not any(name in patch for name in _ITEM_PARAMS[kind]):
+            continue
+        if kind == "hotel":
+            fits = opt.hotel_ok(variant.hotel, params)
+        else:
+            ticket = variant.outbound if kind == "outbound" else variant.back
+            fits = ticket is None or opt.ticket_ok(ticket, params, party)
+        if not fits:
+            raise BusinessError(
+                "PIN_CONFLICT",
+                f"Закреплённая позиция ({_KIND_RU[kind]}) не отвечает новому требованию. План не изменён: "
+                "откажитесь от требования или разрешите заменить эту позицию.",
+            )
 
 
 async def _pin_only(db: AsyncSession, trip: Trip, params: TripParams, keep: list[ItemKind]) -> dict[str, Any]:
@@ -138,6 +250,7 @@ async def _pin_only(db: AsyncSession, trip: Trip, params: TripParams, keep: list
     if list(locked) == params.pinned:
         raise BusinessError("KEEP_IMPOSSIBLE", "Закрепить нечего: билеты входят в пакетный тур и отдельно не выбираются.")
     old_params = trip.params
+    await _claim(db, trip)
     db.add(TripRevision(trip_id=trip.id, revision=trip.revision, params=old_params, plan=trip.plan))
     params.pinned = list(locked)
     trip.params = params.model_dump(mode="json")
@@ -149,10 +262,12 @@ async def _pin_only(db: AsyncSession, trip: Trip, params: TripParams, keep: list
 
 
 async def replace_item(
-    db: AsyncSession, user_id: int, trip_id: int | None, kind: ItemKind, ref_id: int, today: date
+    db: AsyncSession, user_id: int, trip_id: int | None, kind: ItemKind, ref_id: int, today: date,
+    expected_revision: int | None = None,
 ) -> dict[str, Any]:
     """Поставить в план конкретный билет или отель, выбранный пользователем."""
     trip = await get(db, user_id, trip_id)
+    check_revision(trip, expected_revision)
     params = TripParams.model_validate(trip.params)
     params.traveler_ids = await _existing_ids(db, user_id, params.traveler_ids)
     party, params.traveler_ids = await _party(db, user_id, params)
@@ -172,15 +287,19 @@ async def replace_item(
     return await _apply(db, trip, params, variants, party, notices)
 
 
-async def rollback(db: AsyncSession, user_id: int, trip_id: int | None) -> dict[str, Any]:
+async def rollback(
+    db: AsyncSession, user_id: int, trip_id: int | None, expected_revision: int | None = None
+) -> dict[str, Any]:
     """Вернуть план, который был до последнего изменения."""
     trip = await get(db, user_id, trip_id)
+    check_revision(trip, expected_revision)
     snapshot = await db.scalar(
         select(TripRevision).where(TripRevision.trip_id == trip.id).order_by(TripRevision.revision.desc()).limit(1)
     )
     if snapshot is None:
         raise BusinessError("NO_PREVIOUS_VERSION", "У этой поездки ещё нет предыдущих версий.")
     before_params, before_plan = trip.params, trip.plan
+    await _claim(db, trip)
     trip.params, trip.plan, trip.revision = snapshot.params, snapshot.plan, snapshot.revision
     trip.title = _title(TripParams.model_validate(trip.params))
     # Снимок израсходован: повторный откат уходит ещё на шаг назад, а не прыгает туда-обратно.
@@ -361,6 +480,7 @@ async def _apply(
     notices: list[dict[str, str]],
 ) -> dict[str, Any]:
     old_params, old_plan = trip.params, trip.plan
+    await _claim(db, trip)
     db.add(TripRevision(trip_id=trip.id, revision=trip.revision, params=old_params, plan=old_plan))
     trip.params = params.model_dump(mode="json")
     trip.plan = opt.variant_view(variants[0], params, party)
@@ -373,6 +493,27 @@ async def _apply(
         "alternatives": _alternatives(variants, params, party),
         "notices": notices,
     }
+
+
+async def _claim(db: AsyncSession, trip: Trip) -> None:
+    """Занять ревизию: параллельная правка той же версии получит отказ, а не затрёт изменения."""
+    seen = trip.updated_at
+    now = utcnow()
+    result = await db.execute(
+        sql_update(Trip).where(Trip.id == trip.id, Trip.revision == trip.revision, Trip.updated_at == seen)
+        .values(updated_at=now).execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        raise BusinessError("STALE_REVISION", "План изменился одновременно с этой правкой. Повторите изменение.")
+    trip.updated_at = now
+
+
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def _stamp(value: datetime) -> str:
+    return _aware(value).astimezone(UTC).isoformat()
 
 
 def _alternatives(variants: list[opt.Variant], params: TripParams, party: Party) -> list[dict[str, Any]]:

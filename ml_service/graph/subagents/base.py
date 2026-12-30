@@ -27,6 +27,7 @@ async def run_subagent_loop(
     *, domain: Domain, operation: Operation, gateway: LLMGateway, tools: list[BaseTool], system_prompt: str,
     user_prompt: str, config: RunnableConfig, precheck: Callable[[str, dict[str, Any]], str | None] | None = None,
     on_finish: Callable[[list[ToolResult]], str | None] | None = None,
+    on_result: Callable[[ToolResult], None] | None = None,
 ) -> SubAgentOutput:
     by_name = {tool.name: tool for tool in tools}
     llm = gateway.for_role(f"subagent:{domain}")
@@ -70,6 +71,8 @@ async def run_subagent_loop(
                 log.warning("subagent_repeated_refusal", domain=domain, tool=result["op"])
                 return _finalize(domain, operation, summary, results, error)
             results.append(result)
+            if on_result:
+                on_result(result)
             log.info("subagent_tool", domain=domain, tool=result["op"], ok=result["ok"], reason=result.get("reason"))
             # GigaChat принимает результат функции только как JSON.
             payload = result.get("data") or {"error": result.get("reason")}
@@ -110,7 +113,7 @@ def _finalize(
         error = "tool_failed"
     writes = [r for r in kept if r["op"] in WRITE_TOOLS]
     # Субагент вправе не писать, если спрашивает недостающее, но это не должно выглядеть как успех.
-    clarification = not error and operation != "read" and not writes and bool(summary)
+    clarification = not error and operation not in ("read", "preview") and not writes and bool(summary)
     return SubAgentOutput(
         domain=domain, operation=operation, summary_ru=summary, results=kept, error=error,
         ok=error is None and all(r["ok"] for r in kept) and bool(kept or summary), needs_clarification=clarification,

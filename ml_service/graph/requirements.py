@@ -102,3 +102,15 @@ def _added_now(state: GraphState) -> set[str]:
         elif result["ok"] and "comment" in data:
             texts.add(data["comment"]["text"])
     return texts
+
+
+_HYPOTHETICAL = re.compile(
+    r"(?<!\w)(?:а\s+если|что\s+(?:будет|изменится),?\s+если|как\s+изменится|если\s+бы|сколько\s+(?:будет|выйдет|стоит),?\s+если)"
+    r"|(?<!\w)(?:пока|ничего|но)\s+не\s+(?:меняй|изменяй|сохраняй|применяй)(?!\w)"
+    r"|(?<!\w)не\s+(?:сохраняй|применяй)(?!\w)|предпросмотр"
+)
+
+
+def is_hypothetical(text: str) -> bool:
+    """Вопрос «а если…» не должен менять сохранённую поездку, даже если модель приняла его за правку."""
+    return bool(_HYPOTHETICAL.search(text.lower()))

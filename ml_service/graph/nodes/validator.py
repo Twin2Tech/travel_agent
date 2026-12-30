@@ -15,7 +15,7 @@ from ml_service.graph.nodes.preference_review import actual_context, changed_tri
 from ml_service.graph.prompting import format_context, format_history
 from ml_service.graph.render import render_output
 from ml_service.graph.state import GraphState
-from ml_service.tools.domains import all_tool_names
+from ml_service.tools.domains import RESEARCH_TOOLS, all_tool_names
 
 log = get_logger("validator")
 
@@ -30,7 +30,11 @@ _DATE_ISO_RE = re.compile(r"20\d\d-(\d\d)-(\d\d)")
 _DATE_WORD_RE = re.compile(
     rf"(?:(\d{{1,2}})(?:-?го)?\s*(?:по|до|и|[-–—])\s*)?(\d{{1,2}})(?:-?го)?\s+{_MONTH}", re.IGNORECASE
 )
-_LEAK_RE = re.compile(r"\b(?:traveler_|comment_|trip_|ref_)?id\s*[=:]?\s*\d|\"\w+\"\s*:|subagent|tool_call", re.IGNORECASE)
+_URL_RE = re.compile(r"https?://\S+")
+_LEAK_RE = re.compile(
+    r"\b(?:traveler_|comment_|trip_|ref_|preview_|offer_)?id\s*[=:]?\s*\d|\"\w+\"\s*:|subagent|tool_call",
+    re.IGNORECASE,
+)
 _WRITE_RE = re.compile(
     r"(?<!не )(?<!чтобы я )\b(?:сохранил|записал|добавил|обновил|удалил|изменил|перепланировал)[аи]?\b", re.IGNORECASE
 )
@@ -55,12 +59,13 @@ def validate(state: GraphState) -> list[str]:
     outputs = (state.get("subagent_outputs") or {}).values()
     statuses = [status_of(output) for output in outputs]
     reasons = []
-    if _LEAK_RE.search(answer) or any(name in answer for name in all_tool_names()):
+    plain = _URL_RE.sub(" ", answer)
+    if _LEAK_RE.search(plain) or any(name in plain for name in (*all_tool_names(), *RESEARCH_TOOLS)):
         reasons.append("internal_leak")
-    if not _prices(answer) <= _known_prices(state):
+    if not _prices(plain) <= _known_prices(state):
         reasons.append("unsupported_price")
     # В советах даты бывают любыми, а в плане и поиске — только из данных или из разговора.
-    if statuses and "advisor" not in (state.get("subagent_outputs") or {}) and not _dates(answer) <= _known_dates(state):
+    if statuses and "advisor" not in (state.get("subagent_outputs") or {}) and not _dates(plain) <= _known_dates(state):
         reasons.append("unsupported_date")
     # Прошлые записи пользователь мог обсуждать и в чтении, поэтому правило — только для ходов с агентами.
     if statuses and not any(s.startswith("сохранено") for s in statuses) and _WRITE_RE.search(answer):

@@ -19,6 +19,7 @@ INFANT_TICKET_FACTOR = 0.1
 NIGHT_HOURS = range(0, 6)
 # Лёгкое предпочтение уже выбранных позиций: мелкая правка не должна перетряхивать весь план.
 STABILITY_BONUS = 0.03
+SOFT_BONUS = 0.08
 
 _PRICE_WEIGHT = {"cheap": 0.85, "balanced": 0.5, "comfort": 0.15}
 
@@ -202,6 +203,9 @@ def _score(variants: list[Variant], params: TripParams, current: dict[str, int |
     for v in variants:
         kept = sum(1 for kind, ref in v.refs().items() if ref is not None and current.get(kind) == ref)
         v.score = weight * (1 - v.total / price_scale) + (1 - weight) * v.quality + STABILITY_BONUS * kept
+        if params.preferred_amenities:
+            met = len(set(params.preferred_amenities) & set(v.hotel.amenities))
+            v.score += SOFT_BONUS * met / len(params.preferred_amenities)
 
 
 def distinct_by_hotel(variants: list[Variant], limit: int) -> list[Variant]:

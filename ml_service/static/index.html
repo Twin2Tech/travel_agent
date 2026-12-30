@@ -33,6 +33,12 @@
   .item { padding:12px 0; border-top:1px solid var(--line); } .item b { display:block; }
   .row { display:flex; justify-content:space-between; gap:12px; } .num { white-space:nowrap; font-variant-numeric:tabular-nums; }
   .total { font-size:20px; font-weight:600; }
+  .actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
+  .actions button { font-size:14px; padding:5px 10px; }
+  .actions button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .card { margin-top:10px; padding:10px; border:1px solid var(--line); border-radius:10px; background:var(--bg); font-size:14px; }
+  .card b { display:block; }
+  .msg a, .card a { color:var(--accent); }
   @media (max-width:820px) { body { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr) auto; }
     aside { border-left:0; border-top:1px solid var(--line); max-height:32dvh; padding:14px 16px; } #log,form,header { padding-inline:16px; } }
 </style>
@@ -48,7 +54,14 @@
 </main>
 <aside id="plan" aria-label="План поездки"></aside>
 <script>
-const userId = Number(new URLSearchParams(location.search).get("user_id")) || 1;
+const hash = new URLSearchParams(location.hash.slice(1));
+if (hash.get("token")) { sessionStorage.setItem("token", hash.get("token")); history.replaceState(null, "", location.pathname + location.search); }
+const token = sessionStorage.getItem("token") || "";
+const userId = (token && Number(token.split(".")[0])) || Number(new URLSearchParams(location.search).get("user_id")) || 1;
+const headers = { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) };
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2);
+const tz = () => Math.round(-new Date().getTimezoneOffset() / 60);
+const safeUrl = u => /^https?:\/\//.test(u || "") ? u : "";
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const rub = n => n.toLocaleString("ru-RU") + " ₽";
@@ -58,7 +71,8 @@ const HINTS = ["Спланируй поездку в Сочи на неделю 
 
 function markdown(text) {
   const out = []; let list = null;
-  const inline = s => esc(s).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+  const inline = s => esc(s).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/https?:\/\/[^\s<)]+/g, u => `<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`);
   const close = () => { if (list) { out.push(`</${list}>`); list = null; } };
   for (const line of text.split("\n")) {
     const m = line.match(/^\s*(?:([-*•])|(\d+)[.)])\s+(.*)/);
@@ -94,9 +108,84 @@ function showPlan(trip) {
   $("plan").innerHTML = `<h2>${esc(p.origin)} → ${esc(p.destination)}</h2>
     <p class="muted">${day(p.date_from)} – ${day(p.date_to)}${trip.travelers.length ? "<br>" + esc(trip.travelers.join(", ")) : ""}<br>Версия плана: ${trip.revision}</p>
     ${parts}<div class="item"><div class="row total"><span>Итого</span><span class="num">${rub(p.total)}</span></div>
-    <div class="muted">${left}</div></div>`;
+    <div class="muted">${left}</div></div>
+    <div class="actions">
+      <button data-act="cheaper">Подешевле?</button><button data-act="comfort">Покомфортнее?</button>
+      <button data-act="later">На день позже?</button>
+      ${(trip.params.pinned || []).includes("hotel") ? '<button data-act="unpin_hotel">Открепить отель</button>' : '<button data-act="pin_hotel">Закрепить отель</button>'}
+      ${trip.revision > 1 ? '<button data-act="rollback">Отменить изменение</button>' : ""}
+      <button data-act="ics">В календарь</button>
+    </div>`;
+  $("plan").querySelectorAll("[data-act]").forEach(b => b.onclick = () => b.dataset.act === "ics"
+    ? downloadIcs(trip.id) : act({ action: b.dataset.act, trip_id: trip.id, revision: trip.revision }, b.textContent));
 }
-const applyWidgets = ws => (ws || []).filter(w => w.type === "trip_plan").forEach(w => showPlan(w.trip));
+async function downloadIcs(id) {
+  const res = await fetch(`api/v1/trips/${id}/calendar.ics?user_id=${userId}`, { headers });
+  if (!res.ok) { add("error", "Не удалось выгрузить план в календарь."); return; }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(await res.blob()); a.download = `trip-${id}.ics`; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+const MEALS = { none: "без питания", breakfast: "завтрак", half_board: "полупансион", all_inclusive: "всё включено" };
+const STATUS = { synthetic: "демо-цена", found: "цена не перепроверена", rechecked: "цена перепроверена" };
+function applyWidgets(ws, el) {
+  for (const w of ws || []) {
+    if (w.type === "trip_plan") {
+      showPlan(w.trip);
+      document.querySelectorAll("[data-preview]").forEach(b => {
+        if (!w.trip || b.dataset.preview !== `${w.trip.id}:${w.trip.revision}`) b.disabled = true;
+      });
+    }
+    if (w.type === "trip_preview" && el) {
+      const pv = w.preview;
+      for (const o of pv.options) {
+        const d = o.changes.total_difference, card = document.createElement("div");
+        card.className = "card";
+        const p = o.plan, way = t => `${t.transport} ${t.number}, ${t.depart_at}${t.night ? ", ночной" : ""}`;
+        const legs = p.type === "package" ? `Пакетный тур: ${p.package.title}` : `Туда: ${way(p.outbound)}\nОбратно: ${way(p.return)}`;
+        card.innerHTML = `<b>Вариант ${o.number}: ${esc(p.hotel.name)} · ${p.hotel.stars}★</b>
+          <span class="muted">${day(p.date_from)} – ${day(p.date_to)} · ${esc(p.hotel.meal)}<br>${legs.split("\n").map(esc).join("<br>")}</span>
+          <div><strong>${rub(p.total)}</strong>${d ? ` (${d > 0 ? "+" : "−"}${rub(Math.abs(d))})` : ""}</div>
+          <div class="actions"><button class="primary">Применить вариант ${o.number}</button></div>`;
+        card.querySelector("button").dataset.preview = `${pv.trip_id}:${pv.base_revision}`;
+        card.querySelector("button").onclick = () => act({ action: "apply", trip_id: pv.trip_id, revision: pv.base_revision,
+          preview_id: pv.id, option: o.number }, `Применить вариант ${o.number}`);
+        el.append(card);
+      }
+    }
+    if (w.type === "offers" && el) {
+      for (const o of w.offers) {
+        const unknown = Object.entries(o.checks).filter(([, v]) => v === "unknown").map(([k]) => k);
+        const link = safeUrl(o.link), card = document.createElement("div");
+        card.className = "card";
+        card.innerHTML = `<b>${esc(o.hotel)} · ${o.stars}★</b>
+          <span class="muted">${day(o.start_date)}, ночей: ${o.nights}, ${esc(MEALS[o.meal] || "питание неизвестно")}<br>
+          ${rub(o.total)} · ${esc(STATUS[o.price_status])}${unknown.length ? `<br>Не проверено: ${esc(unknown.join(", "))}` : ""}</span>
+          <div class="actions"><button>Перепроверить</button>${link ? `<a href="${esc(link)}" target="_blank" rel="noopener noreferrer">Открыть у продавца</a>` : ""}</div>`;
+        card.querySelector("button").onclick = () => act({ action: "recheck", offer_id: o.id }, "Перепроверить тур");
+        el.append(card);
+      }
+    }
+  }
+  $("log").scrollTop = $("log").scrollHeight;
+}
+async function request(path, body) {
+  const res = await fetch(path, { method: "POST", headers, body: JSON.stringify({ user_id: userId, message_id: newId(), timezone_offset: tz(), ...body }) });
+  const data = await res.json();
+  if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Запрос не прошёл. Попробуйте ещё раз.");
+  return data;
+}
+async function act(body, label) {
+  if ($("send").disabled) return;
+  add("user", label); $("send").disabled = true;
+  const wait = add("assistant", "Считаю…");
+  try {
+    const data = await request("api/v1/action", body);
+    wait.remove(); applyWidgets(data.widgets, add("assistant", data.text));
+  } catch (e) {
+    wait.remove(); add("error", e instanceof TypeError ? "Нет связи с сервером." : e.message);
+  } finally { $("send").disabled = false; }
+}
 
 async function send(text) {
   text = text.trim();
@@ -106,12 +195,8 @@ async function send(text) {
   $("send").disabled = true;
   const wait = add("assistant", "Подбираю…");
   try {
-    const res = await fetch("api/v1/chat", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ user_id: userId, message_id: Date.now().toString(36) + Math.random().toString(36).slice(2),
-        text, timezone_offset: Math.round(-new Date().getTimezoneOffset() / 60) }) });
-    const data = await res.json();
-    if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Запрос не прошёл. Попробуйте ещё раз.");
-    wait.remove(); add("assistant", data.text); applyWidgets(data.widgets);
+    const data = await request("api/v1/chat", { text });
+    wait.remove(); applyWidgets(data.widgets, add("assistant", data.text));
   } catch (e) {
     wait.remove();
     add("error", e instanceof TypeError ? "Нет связи с сервером. Проверьте, что сервис запущен." : e.message);
@@ -122,13 +207,16 @@ $("form").addEventListener("submit", e => { e.preventDefault(); send($("text").v
 $("text").addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send($("text").value); } });
 
 showPlan(null);
-fetch(`api/v1/history?user_id=${userId}`).then(r => r.json()).then(items => {
-  items.forEach(m => { add(m.role, m.text); applyWidgets(m.widgets); });
+fetch(`api/v1/history?user_id=${userId}`, { headers }).then(r => {
+  if (r.status === 401) throw new Error("auth");
+  return r.json();
+}).then(items => {
+  items.forEach(m => applyWidgets(m.widgets, add(m.role, m.text)));
   if (items.length) return;
   const box = document.createElement("div"); box.className = "hints";
   HINTS.forEach(h => { const b = document.createElement("button"); b.type = "button"; b.textContent = h; b.onclick = () => send(h); box.append(b); });
   $("log").append(box);
-}).catch(() => add("error", "Не удалось загрузить историю диалога."));
+}).catch(e => add("error", e.message === "auth" ? "Нужна ссылка с токеном доступа." : "Не удалось загрузить историю диалога."));
 </script>
 </body>
 </html>

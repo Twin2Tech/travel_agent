@@ -11,6 +11,7 @@ from langchain_gigachat import GigaChat
 from pydantic import BaseModel
 
 from ml_service.core.logging import get_logger
+from ml_service.llm.yandex import YandexChat
 from ml_service.settings import Settings
 
 log = get_logger("llm")
@@ -64,7 +65,12 @@ class LLMGateway:
     def _build(self, model: str, temperature: float) -> BaseChatModel:
         s = self._settings
         if not s.gigachat_credentials:
-            raise RuntimeError("GIGACHAT_CREDENTIALS не задан — добавьте ключ в .env")
+            if s.yandex_search_api_key and s.yandex_search_folder_id:
+                return YandexChat(
+                    api_key=s.yandex_search_api_key, folder_id=s.yandex_search_folder_id, model=s.yandex_model,
+                    temperature=temperature, timeout=s.gigachat_timeout_seconds,
+                )
+            raise RuntimeError("Не задан ключ модели: GIGACHAT_CREDENTIALS или ключ Yandex AI Studio")
         optional = {
             "base_url": s.gigachat_base_url, "auth_url": s.gigachat_auth_url,
             "ca_bundle_file": s.gigachat_ca_bundle_file,

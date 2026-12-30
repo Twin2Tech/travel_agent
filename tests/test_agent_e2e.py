@@ -64,10 +64,11 @@ async def chat(core_url, tmp_path, user_id):
     """chat(gateway) → функция отправки сообщения в поднятый ML-сервис."""
     apps = []
 
-    async def start(gateway):
+    async def start(gateway, **extra):
         settings = Settings(
             _env_file=None, mcp_base_url=core_url, gigachat_credentials="test",
             history_database_url=f"sqlite+aiosqlite:///{(tmp_path / 'history.db').as_posix()}",
+            **({"fast_path_enabled": False} | extra),
         )
         gateway.defaults.setdefault("guard", SAFE)
         gateway.defaults.setdefault("reviewer", ReviewOutput(checks=[]))

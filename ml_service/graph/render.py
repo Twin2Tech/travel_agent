@@ -119,6 +119,54 @@ def _difference(alternative: dict[str, Any]) -> str:
     return f" ({'дороже' if delta > 0 else 'дешевле'} на {rub(abs(delta))})" if delta else ""
 
 
+_MEAL_RU = {"none": "без питания", "breakfast": "завтрак", "half_board": "полупансион", "all_inclusive": "всё включено"}
+_STATUS_RU = {"synthetic": "демо-цена", "found": "цена из поиска, не перепроверена", "rechecked": "цена перепроверена"}
+
+
+def _offer(o: dict[str, Any]) -> str:
+    rating = f", рейтинг {o['rating']}" if o.get("rating") else ""
+    meal = _MEAL_RU.get(o.get("meal") or "", "питание неизвестно")
+    parts = [
+        f"{o['hotel']}, {o['stars']}★{rating}, {meal}; {o['origin']} → {o['destination']}, "
+        f"вылет {ru_date(o['start_date'])}, "
+        f"ночей: {o['nights']} — {rub(o['total'])} за группу ({_STATUS_RU[o['price_status']]})"
+    ]
+    if o.get("operator"):
+        parts.append(f"туроператор {o['operator']}")
+    if o.get("included"):
+        parts.append("включено: " + ", ".join(o["included"]))
+    for s in o.get("surcharges") or []:
+        parts.append(f"доплата {s['name']}: {rub(s['amount'])}" if s.get("amount") is not None
+                     else f"доплата {s['name']} не учтена в итоге")
+    unknown = [k for k, v in (o.get("checks") or {}).items() if v == "unknown"]
+    failed = [k for k, v in (o.get("checks") or {}).items() if v == "fail"]
+    if unknown:
+        parts.append("не проверено: " + ", ".join(unknown))
+    if failed:
+        parts.append("не соответствует: " + ", ".join(failed))
+    if o.get("link"):
+        parts.append(f"ссылка: {o['link']}")
+    return "; ".join(parts)
+
+
+def _research(data: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    if w := data.get("weather"):
+        lines.append(f"Погода, {w['city']}: днём около {w['day_c']} °C, ночью около {w['night_c']} °C, "
+                     f"дней с осадками {w['rainy_days']} из {w['days']}. {w['note']}")
+    if g := data.get("guide"):
+        lines.append(f"Путеводитель, {g['city']}: {g['text'][:600]}")
+    if c := data.get("currency"):
+        lines.append(f"Курс на {c['date']}: за 1 {c['code']} в рублях {c['rub_per_unit']}")
+    if "places" in data:
+        lines += [f"- {p['name']}, {p['address']} {p['url']}" for p in data["places"]] or ["Мест не найдено."]
+    if "web_results" in data:
+        lines += [f"- {r['title']}: {r['snippet']} {r['url']}" for r in data["web_results"]] or ["Поиск ничего не дал."]
+    if lines and (src := data.get("source")) and isinstance(src, dict):
+        lines.append(f"Источник: {src['name']} {src['url']}".rstrip() + f", проверено {src['checked_at'][:10]}")
+    return lines
+
+
 def render_result(result: ToolResult) -> str:
     """Факты одного вызова тула."""
     data = result.get("data") or {}
@@ -134,6 +182,22 @@ def render_result(result: ToolResult) -> str:
             f"{'пакетный тур, ' if a['type'] == 'package' else ''}итого {rub(a['total'])}{_difference(a)}"
             for a in data["alternatives"]
         ]
+    if preview := data.get("preview"):
+        lines.append("Предпросмотр. Сохранённый план не изменён.")
+        for option in preview["options"]:
+            lines.append(f"Вариант {option['number']}. {render_plan(option['plan'])}")
+            lines += _changes(option["changes"])
+    if "offers" in data:
+        lines += [f"{i}. {_offer(o)}" for i, o in enumerate(data["offers"], start=1)] or ["Подходящих туров не найдено."]
+    if offer := data.get("offer"):
+        lines.append(f"Перепроверенный тур: {_offer(offer)}")
+        lines += [f"- {c}" for c in data.get("offer_changes") or []] or ["Цена и условия не изменились."]
+    if "price_hints" in data:
+        lines.append(f"Ориентировочные цены {data['route']} ({data['source']}):")
+        lines += [f"- {ru_date(h['date'])}: около {rub(h['price'])}, {h['airline']}" for h in data["price_hints"]] or [
+            "Данных за этот месяц нет."
+        ]
+    lines += _research(data)
     for i, option in enumerate(data.get("options") or [], start=1):
         lines.append(f"Вариант {i}. {render_plan(option)}")
     for key, one in (("tickets", _ticket), ("hotels", _hotel), ("tours", _tour)):
@@ -181,4 +245,8 @@ def shown_refs(outputs: dict[Domain, SubAgentOutput]) -> str:
             refs += [f"отель «{h['name']}» id={h['id']}" for h in data.get("hotels") or []]
             refs += [f"отель «{a['hotel']}» id={a['hotel_id']}" for a in data.get("alternatives") or []]
             refs += [f"отель «{o['hotel']['name']}» id={o['hotel']['id']}" for o in data.get("options") or []]
+            if preview := data.get("preview"):
+                refs += [f"предпросмотр preview_id={preview['id']} вариант {o['number']} «{o['plan']['hotel']['name']}»"
+                         for o in preview["options"]]
+            refs += [f"тур {i} «{o['hotel']}» offer_id={o['id']}" for i, o in enumerate(data.get("offers") or [], start=1)]
     return "; ".join(dict.fromkeys(refs))

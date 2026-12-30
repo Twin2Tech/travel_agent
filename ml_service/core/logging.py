@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import sys
 from typing import Any
 
@@ -9,9 +10,20 @@ import structlog
 
 from ml_service.settings import Settings
 
+_SECRET_RE = re.compile(r"((?:sig|token|key|api_key|credentials)=)[^&\s'\"]+", re.IGNORECASE)
+
+
+def redact(_: Any, __: str, event: dict[str, Any]) -> dict[str, Any]:
+    """Не выпускать подписи и ключи из адресов в логи."""
+    for name, value in event.items():
+        if isinstance(value, str) and "=" in value:
+            event[name] = _SECRET_RE.sub(r"\1***", value)
+    return event
+
 
 def configure_logging(settings: Settings) -> None:
     shared: list[Any] = [
+        redact,
         structlog.contextvars.merge_contextvars,
         structlog.stdlib.add_log_level,
         structlog.stdlib.add_logger_name,
@@ -36,6 +48,8 @@ def configure_logging(settings: Settings) -> None:
     root.handlers = [handler]
     root.setLevel(settings.log_level.upper())
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    # Журнал доступа uvicorn пишет query-строку целиком, вместе с подписью MCP.
+    logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 
 
 def get_logger(name: str) -> Any:

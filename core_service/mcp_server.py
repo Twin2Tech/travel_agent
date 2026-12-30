@@ -6,16 +6,22 @@
 """
 from __future__ import annotations
 
+import functools
+import hashlib
+import json
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core_service.db import Sessions
+from core_service import auth
+from core_service.db import Sessions, WriteReceipt, utcnow
 from core_service.schemas import (
     Amenity,
     BusinessError,
@@ -27,6 +33,10 @@ from core_service.schemas import (
     notice,
 )
 from core_service.services import catalog, travelers, trips
+from core_service.services.offers import OfferService
+
+Call = tuple[str, dict[str, Any]]
+_CALL: ContextVar[Call | None] = ContextVar("mcp_call", default=None)
 
 Op = Callable[[AsyncSession, int, date], Awaitable[dict[str, Any]]]
 
@@ -59,10 +69,17 @@ Amenities = Annotated[
     list[Amenity] | None,
     Field(description="Обязательные удобства отеля. При изменении передавай полный новый список, [] снимает требование"),
 ]
+Preferred = Annotated[
+    list[Amenity] | None,
+    Field(description="Желательные, но необязательные удобства отеля: дают бонус, но не отсекают варианты"),
+]
+Revision = Annotated[int | None, Field(description="Служебное поле: не указывай")]
 TripId = Annotated[int | None, Field(description="id поездки. Не указывай для текущей (последней) поездки")]
 
 
-def build_mcp(get_sessions: Callable[[], Sessions]) -> FastMCP:
+def build_mcp(
+    get_sessions: Callable[[], Sessions], get_offers: Callable[[], OfferService] | None = None, secret: str = "",
+) -> FastMCP:
     mcp = FastMCP(
         "travel-core",
         stateless_http=True,
@@ -73,7 +90,7 @@ def build_mcp(get_sessions: Callable[[], Sessions]) -> FastMCP:
     )
 
     async def read(ctx: Context, op: Op) -> dict[str, Any]:
-        user_id, today = _request_context(ctx)
+        user_id, today = _request_context(ctx, secret)
         async with get_sessions()() as db:
             try:
                 return await op(db, user_id, today)
@@ -81,13 +98,30 @@ def build_mcp(get_sessions: Callable[[], Sessions]) -> FastMCP:
                 return {"notices": [notice("error", exc.code, exc.message)], **exc.extra}
 
     async def write(ctx: Context, op: Op) -> dict[str, Any]:
-        user_id, today = _request_context(ctx)
+        user_id, today = _request_context(ctx, secret)
+        key = _receipt_key(ctx, user_id)
         try:
             async with get_sessions().begin() as db:  # при отказе транзакция откатывается
+                if key and (done := await db.get(WriteReceipt, key)):
+                    return done.response
                 result = await op(db, user_id, today)
+                response = {"applied": True, "notices": [], **result}
+                if key:
+                    await db.execute(delete(WriteReceipt).where(WriteReceipt.created_at < utcnow() - timedelta(days=1)))
+                    db.add(WriteReceipt(key=key, user_id=user_id, response=response))
         except BusinessError as exc:
             return {"applied": False, "notices": [notice("error", exc.code, exc.message)], **exc.extra}
-        return {"applied": True, "notices": [], **result}
+        return response
+
+    async def external(ctx: Context, op: Callable[[OfferService, int, date], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
+        """Операции с внешним поставщиком сами управляют короткими сессиями БД."""
+        user_id, today = _request_context(ctx, secret)
+        try:
+            if get_offers is None:
+                raise BusinessError("SOURCE_DISABLED", "Поставщик предложений не настроен.")
+            return await op(get_offers(), user_id, today)
+        except BusinessError as exc:
+            return {"notices": [notice("error", exc.code, exc.message)], **exc.extra}
 
     # --- Путешественники ---
 
@@ -303,6 +337,7 @@ def build_mcp(get_sessions: Callable[[], Sessions]) -> FastMCP:
         hotel_max_center_km: CenterKm = None,
         meal: MealArg = None,
         amenities: Amenities = None,
+        preferred_amenities: Preferred = None,
         traveler_ids: TravelerIds = None,
         adults: Adults = None,
         children: Children = None,
@@ -330,6 +365,7 @@ def build_mcp(get_sessions: Callable[[], Sessions]) -> FastMCP:
         hotel_max_center_km: CenterKm = None,
         meal: MealArg = None,
         amenities: Amenities = None,
+        preferred_amenities: Preferred = None,
         traveler_ids: TravelerIds = None,
         adults: Adults = None,
         children: Children = None,
@@ -361,6 +397,7 @@ def build_mcp(get_sessions: Callable[[], Sessions]) -> FastMCP:
         hotel_max_center_km: CenterKm = None,
         meal: MealArg = None,
         amenities: Amenities = None,
+        preferred_amenities: Preferred = None,
         traveler_ids: Annotated[
             list[int] | None, Field(description="Полный новый состав поездки: id всех, кто едет")
         ] = None,
@@ -374,14 +411,63 @@ def build_mcp(get_sessions: Callable[[], Sessions]) -> FastMCP:
         release: Annotated[
             list[ItemKind] | None, Field(description="Что из закреплённого пользователь снова разрешил менять")
         ] = None,
+        expected_revision: Revision = None,
     ) -> dict[str, Any]:
         """Изменить условия поездки и перепланировать её. Передавай только то, что меняется."""
         patch = _given(locals(), skip={"trip_id", "keep", "release", "remove_budget"})
         if remove_budget:
             patch["budget"] = None
-        return await write(
-            ctx, lambda db, user_id, today: trips.update(db, user_id, trip_id, patch, keep or [], today, release or [])
-        )
+        return await write(ctx, lambda db, user_id, today: trips.update(
+            db, user_id, trip_id, patch, keep or [], today, release or [], expected_revision
+        ))
+
+    @mcp.tool()
+    async def trip_preview(
+        ctx: Context,
+        trip_id: TripId = None,
+        origin: Annotated[str | None, Field(description="Новый город отправления")] = None,
+        destination: Annotated[str | None, Field(description="Новое направление")] = None,
+        date_from: Annotated[date | None, Field(description="Новая дата начала, длительность сохраняется")] = None,
+        date_to: Annotated[date | None, Field(description="Новая дата окончания")] = None,
+        budget: Budget = None,
+        remove_budget: Annotated[bool, Field(description="true — снять ограничение бюджета")] = False,
+        priority: PriorityArg = None,
+        flex_days: Flex = None,
+        transport: TransportArg = None,
+        direct_only: Direct = None,
+        no_night: NoNight = None,
+        baggage: Baggage = None,
+        hotel_min_stars: Stars = None,
+        hotel_min_rating: Rating = None,
+        hotel_max_center_km: CenterKm = None,
+        meal: MealArg = None,
+        amenities: Amenities = None,
+        preferred_amenities: Preferred = None,
+        traveler_ids: Annotated[list[int] | None, Field(description="Полный новый состав поездки")] = None,
+        adults: Adults = None,
+        children: Children = None,
+        keep: Annotated[list[ItemKind] | None, Field(description="Что не менять: outbound, return, hotel")] = None,
+        release: Annotated[list[ItemKind] | None, Field(description="Что из закреплённого можно менять")] = None,
+    ) -> dict[str, Any]:
+        """Показать, как изменится поездка при новых условиях, НЕ меняя сохранённый план. Для вопросов «а если…»."""
+        patch = _given(locals(), skip={"trip_id", "keep", "release", "remove_budget"})
+        if remove_budget:
+            patch["budget"] = None
+        user_id, today = _request_context(ctx, secret)
+        try:
+            async with get_sessions().begin() as db:
+                return await trips.preview(db, user_id, trip_id, patch, keep or [], today, release or [])
+        except BusinessError as exc:
+            return {"notices": [notice("error", exc.code, exc.message)], **exc.extra}
+
+    @mcp.tool()
+    async def trip_preview_apply(
+        ctx: Context,
+        preview_id: Annotated[int, Field(description="id предпросмотра из истории")],
+        option: Annotated[int, Field(description="Номер выбранного варианта, начиная с 1")] = 1,
+    ) -> dict[str, Any]:
+        """Применить к поездке вариант из предпросмотра, который выбрал пользователь."""
+        return await write(ctx, lambda db, user_id, today: trips.apply_preview(db, user_id, preview_id, option, today))
 
     @mcp.tool()
     async def trip_item_replace(
@@ -391,16 +477,17 @@ def build_mcp(get_sessions: Callable[[], Sessions]) -> FastMCP:
         ],
         ref_id: Annotated[int, Field(description="id выбранного билета или отеля из результатов поиска")],
         trip_id: TripId = None,
+        expected_revision: Revision = None,
     ) -> dict[str, Any]:
         """Поставить в план конкретный билет или отель, который выбрал пользователь."""
         return await write(
-            ctx, lambda db, user_id, today: trips.replace_item(db, user_id, trip_id, kind, ref_id, today)
+            ctx, lambda db, user_id, today: trips.replace_item(db, user_id, trip_id, kind, ref_id, today, expected_revision)
         )
 
     @mcp.tool()
-    async def trip_rollback(ctx: Context, trip_id: TripId = None) -> dict[str, Any]:
+    async def trip_rollback(ctx: Context, trip_id: TripId = None, expected_revision: Revision = None) -> dict[str, Any]:
         """Отменить последнее изменение поездки и вернуть предыдущую версию плана."""
-        return await write(ctx, lambda db, user_id, _: trips.rollback(db, user_id, trip_id))
+        return await write(ctx, lambda db, user_id, _: trips.rollback(db, user_id, trip_id, expected_revision))
 
     @mcp.tool()
     async def trip_get(ctx: Context, trip_id: TripId = None) -> dict[str, Any]:
@@ -431,9 +518,77 @@ def build_mcp(get_sessions: Callable[[], Sessions]) -> FastMCP:
 
         return await write(ctx, op)
 
+    # --- Предложения поставщиков ---
+
+    @mcp.tool()
+    async def offer_search(
+        ctx: Context,
+        origin: Annotated[str, Field(description="Город вылета")],
+        destination: Annotated[str, Field(description="Курорт, город или страна отдыха")],
+        date_from: Annotated[date, Field(description="Самая ранняя дата вылета, ГГГГ-ММ-ДД")],
+        date_to: Annotated[date | None, Field(description="Самая поздняя дата вылета, до 14 дней после date_from")] = None,
+        nights: Annotated[int, Field(description="Число ночей")] = 7,
+        budget: Budget = None,
+        hotel_min_stars: Stars = None,
+        meal: MealArg = None,
+        no_night: NoNight = None,
+        baggage: Baggage = None,
+        traveler_ids: TravelerIds = None,
+        adults: Adults = None,
+        children: Children = None,
+    ) -> dict[str, Any]:
+        """Найти пакетные туры у поставщика с ценой на группу и проверкой обязательных условий."""
+        return await external(ctx, lambda svc, user_id, today: svc.search(
+            user_id, today, origin=origin, destination=destination, date_from=date_from, date_to=date_to or date_from,
+            nights=nights, traveler_ids=traveler_ids or [], adults=adults or 0, children=children or 0,
+            budget=budget or None, min_stars=hotel_min_stars or 0, meal=meal or "none", no_night=bool(no_night),
+            baggage=bool(baggage),
+        ))
+
+    @mcp.tool()
+    async def offer_recheck(
+        ctx: Context, offer_id: Annotated[int, Field(description="id предложения из результатов поиска туров у поставщика")]
+    ) -> dict[str, Any]:
+        """Перепроверить у поставщика цену и условия выбранного тура и получить ссылку на него."""
+        return await external(ctx, lambda svc, user_id, _: svc.recheck(user_id, offer_id))
+
+    @mcp.tool()
+    async def flight_price_hints(
+        ctx: Context,
+        origin: Annotated[str, Field(description="Город вылета")],
+        destination: Annotated[str, Field(description="Город прилёта")],
+        month: Annotated[date, Field(description="Любая дата нужного месяца, ГГГГ-ММ-ДД")],
+    ) -> dict[str, Any]:
+        """Ориентировочные рыночные цены авиабилетов на месяц по данным прошлых поисков."""
+        return await external(ctx, lambda svc, *_: svc.flight_prices(origin, destination, month))
+
     for tool in mcp._tool_manager.list_tools():
         tool.parameters = simplify_schema(tool.parameters)
+        tool.fn = _tracked(tool.name, tool.fn)
     return mcp
+
+
+def _tracked(name: str, fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+    @functools.wraps(fn)
+    async def wrapper(**kwargs: Any) -> Any:
+        args = {k: v for k, v in kwargs.items() if k != "ctx" and v is not None}
+        token = _CALL.set((name, args))
+        try:
+            return await fn(**kwargs)
+        finally:
+            _CALL.reset(token)
+
+    return wrapper
+
+
+def _receipt_key(ctx: Context, user_id: int) -> str | None:
+    request = ctx.request_context.request
+    request_id = request.query_params.get("request_id") if request is not None else None
+    call = _CALL.get()
+    if not request_id or call is None:
+        return None
+    raw = json.dumps([user_id, request_id, *call], ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode()).hexdigest()
 
 
 def simplify_schema(node: Any) -> Any:
@@ -459,7 +614,7 @@ def simplify_schema(node: Any) -> Any:
     return result
 
 
-def _request_context(ctx: Context) -> tuple[int, date]:
+def _request_context(ctx: Context, secret: str = "") -> tuple[int, date]:
     request = ctx.request_context.request
     query = request.query_params if request is not None else {}
     try:
@@ -467,6 +622,8 @@ def _request_context(ctx: Context) -> tuple[int, date]:
         offset = int(query.get("timezone_offset", 3))
     except (KeyError, ValueError) as exc:
         raise ValueError("user_id query parameter is required") from exc
+    if secret and not auth.verify(secret, "mcp", user_id, query.get("sig", "")):
+        raise ValueError("invalid MCP signature")
     return user_id, (datetime.now(UTC) + timedelta(hours=offset)).date()
 
 

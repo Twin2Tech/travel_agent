@@ -6,10 +6,10 @@ from typing import Annotated, Any, Literal, TypedDict
 from langchain_core.messages import BaseMessage
 
 Domain = Literal["travelers", "transport", "hotels", "tours", "planner", "advisor"]
-Operation = Literal["create", "update", "delete", "read", "mixed"]
+Operation = Literal["create", "update", "delete", "read", "mixed", "preview"]
 Intent = Literal[
     "travelers_update", "travelers_query", "ticket_search", "hotel_search", "tour_search",
-    "trip_create", "trip_update", "trip_delete", "trip_query", "travel_advice", "small_talk", "unknown",
+    "trip_create", "trip_update", "trip_preview", "trip_delete", "trip_query", "travel_advice", "small_talk", "unknown",
 ]
 
 # Операция однозначно следует из интента везде, кроме travelers_update.
@@ -21,6 +21,7 @@ INTENTS: dict[Intent, tuple[Domain | None, Operation]] = {
     "tour_search": ("tours", "read"),
     "trip_create": ("planner", "create"),
     "trip_update": ("planner", "update"),
+    "trip_preview": ("planner", "preview"),
     "trip_delete": ("planner", "delete"),
     "trip_query": ("planner", "read"),
     "travel_advice": ("advisor", "read"),

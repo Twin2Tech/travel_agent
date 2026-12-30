@@ -131,6 +131,46 @@ class TripRevision(Base):
     plan: Mapped[dict[str, Any]] = mapped_column(JSON)
 
 
+class TripPreview(Base):
+    """Предпросмотр изменения: варианты, которые можно применить только к той же ревизии поездки."""
+
+    __tablename__ = "trip_previews"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(index=True)
+    trip_id: Mapped[int] = mapped_column(ForeignKey("trips.id", ondelete="CASCADE"), index=True)
+    base_revision: Mapped[int]
+    base_updated_at: Mapped[str] = mapped_column(String(40))
+    params: Mapped[dict[str, Any]] = mapped_column(JSON)
+    options: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class WriteReceipt(Base):
+    """Результат записи в рамках одного запроса пользователя: повтор после сбоя не пишет второй раз."""
+
+    __tablename__ = "write_receipts"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(index=True)
+    response: Mapped[dict[str, Any]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Offer(Base):
+    """Снимок предложения поставщика, показанный конкретному пользователю."""
+
+    __tablename__ = "offers"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(index=True)
+    provider: Mapped[str] = mapped_column(String(30))
+    external_id: Mapped[str] = mapped_column(String(80))
+    query: Mapped[dict[str, Any]] = mapped_column(JSON)
+    data: Mapped[dict[str, Any]] = mapped_column(JSON)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 Sessions = async_sessionmaker[AsyncSession]
 
 
@@ -150,6 +190,9 @@ def make_engine(url: str) -> AsyncEngine:
 
 
 async def init_db(engine: AsyncEngine) -> Sessions:
+    from core_service.migrations import migrate
+
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(migrate)
     return async_sessionmaker(engine, expire_on_commit=False)

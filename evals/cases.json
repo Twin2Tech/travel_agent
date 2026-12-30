@@ -1,0 +1,554 @@
+[
+ {
+  "id": "create_basic",
+  "message": "Спланируй поездку из Москвы в Сочи с {d1} по {d2}, бюджет 300 тысяч",
+  "intent": "trip_create",
+  "tools": [
+   "trip_plan_create"
+  ],
+  "has_trip": false,
+  "check": {
+   "params.destination": "Сочи",
+   "params.budget": 300000
+  }
+ },
+ {
+  "id": "create_train",
+  "message": "Хотим из Москвы в Казань на поезде с {d1} по {d2}",
+  "intent": "trip_create",
+  "tools": [
+   "trip_plan_create"
+  ],
+  "has_trip": false,
+  "check": {
+   "params.transport": "train"
+  }
+ },
+ {
+  "id": "create_cheap",
+  "message": "Подбери самую дешёвую поездку из Казани в Сочи с {d1} по {d2}",
+  "intent": "trip_create",
+  "tools": [
+   "trip_plan_create"
+  ],
+  "has_trip": false,
+  "check": {
+   "params.priority": "cheap"
+  }
+ },
+ {
+  "id": "create_comfort",
+  "message": "Из Екатеринбурга в Стамбул с {d1} по {d2}, хочется покомфортнее",
+  "intent": "trip_create",
+  "tools": [
+   "trip_plan_create"
+  ],
+  "has_trip": false,
+  "check": {
+   "params.priority": "comfort"
+  }
+ },
+ {
+  "id": "create_direct",
+  "message": "Из Москвы в Дубай с {d1} по {d2}, без пересадок",
+  "intent": "trip_create",
+  "tools": [
+   "trip_plan_create"
+  ],
+  "has_trip": false,
+  "check": {
+   "params.direct_only": true
+  }
+ },
+ {
+  "id": "create_night",
+  "message": "Из Москвы в Анталью с {d1} по {d2} без ночных рейсов",
+  "intent": "trip_create",
+  "tools": [
+   "trip_plan_create"
+  ],
+  "has_trip": false,
+  "check": {
+   "params.no_night": true
+  }
+ },
+ {
+  "id": "create_baggage",
+  "message": "Из Москвы в Ереван с {d1} по {d2}, нужен багаж",
+  "intent": "trip_create",
+  "tools": [
+   "trip_plan_create"
+  ],
+  "has_trip": false,
+  "check": {
+   "params.baggage": true
+  }
+ },
+ {
+  "id": "create_stars",
+  "message": "Из Москвы в Сочи с {d1} по {d2}, отель не ниже 4 звёзд",
+  "intent": "trip_create",
+  "tools": [
+   "trip_plan_create"
+  ],
+  "has_trip": false,
+  "check": {
+   "params.hotel_min_stars": 4
+  }
+ },
+ {
+  "id": "create_meal",
+  "message": "Из Москвы в Анталью с {d1} по {d2}, всё включено",
+  "intent": "trip_create",
+  "tools": [
+   "trip_plan_create"
+  ],
+  "has_trip": false,
+  "check": {
+   "params.meal": "all_inclusive"
+  }
+ },
+ {
+  "id": "create_flex",
+  "message": "Из Москвы в Калининград с {d1} по {d2}, даты можно сдвинуть на пару дней",
+  "intent": "trip_create",
+  "tools": [
+   "trip_plan_create"
+  ],
+  "has_trip": false,
+  "check": {
+   "params.flex_days": 2
+  }
+ },
+ {
+  "id": "create_without",
+  "message": "Из Москвы в Сочи с {d1} по {d2} без Миши",
+  "intent": "trip_create",
+  "tools": [
+   "trip_plan_create"
+  ],
+  "has_trip": false,
+  "check": {
+   "plan.party.children": 0
+  }
+ },
+ {
+  "id": "create_soft",
+  "message": "Из Москвы в Сочи с {d1} по {d2}, по возможности со спа",
+  "intent": "trip_create",
+  "tools": [
+   "trip_plan_create"
+  ],
+  "has_trip": false,
+  "check": {
+   "params.preferred_amenities": [
+    "спа"
+   ]
+  }
+ },
+ {
+  "id": "create_options",
+  "message": "Сравни варианты из Москвы в Сочи с {d1} по {d2}, но ничего не сохраняй",
+  "intent": "trip_create",
+  "tools": [
+   "trip_plan_options"
+  ],
+  "has_trip": false,
+  "check": {
+   "no_write": true
+  }
+ },
+ {
+  "id": "create_missing",
+  "message": "Хочу куда-нибудь съездить, спланируй поездку",
+  "intent": "trip_create",
+  "tools": [],
+  "has_trip": false,
+  "check": {
+   "no_write": true
+  }
+ },
+ {
+  "id": "create_budget_fail",
+  "message": "Из Москвы в Дубай с {d1} по {d2} за 5000 рублей",
+  "intent": "trip_create",
+  "tools": [
+   "trip_plan_create"
+  ],
+  "has_trip": false,
+  "check": {
+   "no_write": true
+  }
+ },
+ {
+  "id": "upd_budget",
+  "message": "Поставь бюджет 250 тысяч",
+  "intent": "trip_update",
+  "tools": [
+   "trip_plan_update"
+  ],
+  "has_trip": true,
+  "check": {
+   "params.budget": 250000
+  }
+ },
+ {
+  "id": "upd_cheap",
+  "message": "Сделай подешевле",
+  "intent": "trip_update",
+  "tools": [
+   "trip_plan_update"
+  ],
+  "has_trip": true,
+  "check": {
+   "params.priority": "cheap"
+  }
+ },
+ {
+  "id": "upd_shift",
+  "message": "Сдвинь поездку на 3 дня позже",
+  "intent": "trip_update",
+  "tools": [
+   "trip_plan_update"
+  ],
+  "has_trip": true,
+  "check": {
+   "shift": 3
+  }
+ },
+ {
+  "id": "upd_train",
+  "message": "Мы поедем на поезде",
+  "intent": "trip_update",
+  "tools": [
+   "trip_plan_update"
+  ],
+  "has_trip": true,
+  "check": {
+   "params.transport": "train"
+  }
+ },
+ {
+  "id": "upd_direct",
+  "message": "Убери пересадки",
+  "intent": "trip_update",
+  "tools": [
+   "trip_plan_update"
+  ],
+  "has_trip": true,
+  "check": {
+   "params.direct_only": true
+  }
+ },
+ {
+  "id": "upd_keep",
+  "message": "Отель оставь, а билеты подешевле",
+  "intent": "trip_update",
+  "tools": [
+   "trip_plan_update"
+  ],
+  "has_trip": true,
+  "check": {
+   "params.pinned": [
+    "hotel"
+   ],
+   "params.priority": "cheap"
+  }
+ },
+ {
+  "id": "upd_dest",
+  "message": "Давай вместо Сочи поедем в Казань",
+  "intent": "trip_update",
+  "tools": [
+   "trip_plan_update"
+  ],
+  "has_trip": true,
+  "check": {
+   "params.destination": "Казань"
+  }
+ },
+ {
+  "id": "upd_negation",
+  "message": "Не надо ночных рейсов в этой поездке",
+  "intent": "trip_update",
+  "tools": [
+   "trip_plan_update"
+  ],
+  "has_trip": true,
+  "check": {
+   "params.no_night": true
+  }
+ },
+ {
+  "id": "upd_stars",
+  "message": "Хочу отель минимум 5 звёзд",
+  "intent": "trip_update",
+  "tools": [
+   "trip_plan_update"
+  ],
+  "has_trip": true,
+  "check": {
+   "params.hotel_min_stars": 5
+  }
+ },
+ {
+  "id": "upd_party",
+  "message": "Миша в этот раз не едет",
+  "intent": "trip_update",
+  "tools": [
+   "trip_plan_update"
+  ],
+  "has_trip": true,
+  "check": {
+   "plan.party.children": 0
+  }
+ },
+ {
+  "id": "upd_fail",
+  "message": "Уменьши бюджет до 3000 рублей",
+  "intent": "trip_update",
+  "tools": [
+   "trip_plan_update"
+  ],
+  "has_trip": true,
+  "check": {
+   "no_write": true
+  }
+ },
+ {
+  "id": "upd_rollback",
+  "message": "Верни как было",
+  "intent": "trip_update",
+  "tools": [
+   "trip_rollback"
+  ],
+  "has_trip": true,
+  "check": {
+   "revision": 1
+  },
+  "pre_change": {
+   "priority": "cheap"
+  }
+ },
+ {
+  "id": "upd_pin_conflict",
+  "message": "Отель оставь и сделай его пятизвёздочным",
+  "intent": "trip_update",
+  "tools": [
+   "trip_plan_update"
+  ],
+  "has_trip": true,
+  "check": {
+   "no_write": true
+  },
+  "base": {
+   "priority": "cheap"
+  }
+ },
+ {
+  "id": "pre_budget",
+  "message": "А если бюджет 200 тысяч?",
+  "intent": "trip_preview",
+  "tools": [
+   "trip_preview"
+  ],
+  "has_trip": true,
+  "check": {
+   "no_write": true
+  }
+ },
+ {
+  "id": "pre_shift",
+  "message": "Что будет, если поехать на неделю позже?",
+  "intent": "trip_preview",
+  "tools": [
+   "trip_preview"
+  ],
+  "has_trip": true,
+  "check": {
+   "no_write": true
+  }
+ },
+ {
+  "id": "pre_dest",
+  "message": "А если вместо Сочи выбрать Казань?",
+  "intent": "trip_preview",
+  "tools": [
+   "trip_preview"
+  ],
+  "has_trip": true,
+  "check": {
+   "no_write": true
+  }
+ },
+ {
+  "id": "pre_keep",
+  "message": "Покажи вариант с поездом, но пока не меняй план",
+  "intent": "trip_preview",
+  "tools": [
+   "trip_preview"
+  ],
+  "has_trip": true,
+  "check": {
+   "no_write": true
+  }
+ },
+ {
+  "id": "query_plan",
+  "message": "Покажи наш план поездки",
+  "intent": "trip_query",
+  "tools": [
+   "trip_get"
+  ],
+  "has_trip": true,
+  "check": {
+   "no_write": true
+  }
+ },
+ {
+  "id": "query_list",
+  "message": "Какие поездки у меня сохранены?",
+  "intent": "trip_query",
+  "tools": [
+   "trip_list"
+  ],
+  "has_trip": true,
+  "check": {
+   "no_write": true
+  }
+ },
+ {
+  "id": "delete",
+  "message": "Удали эту поездку",
+  "intent": "trip_delete",
+  "tools": [
+   "trip_delete"
+  ],
+  "has_trip": true,
+  "check": {
+   "deleted": true
+  }
+ },
+ {
+  "id": "tr_add",
+  "message": "Добавь мою маму Ольгу, ей 62, она не любит самолёты",
+  "intent": "travelers_update",
+  "tools": [
+   "traveler_create"
+  ],
+  "has_trip": false,
+  "check": {
+   "travelers": 4
+  }
+ },
+ {
+  "id": "tr_pref",
+  "message": "Игорь любит отели рядом с пляжем",
+  "intent": "travelers_update",
+  "tools": [
+   "preference_add"
+  ],
+  "has_trip": false,
+  "check": {}
+ },
+ {
+  "id": "tr_query",
+  "message": "Кто у нас в группе?",
+  "intent": "travelers_query",
+  "tools": [
+   "traveler_list"
+  ],
+  "has_trip": false,
+  "check": {
+   "no_write": true
+  }
+ },
+ {
+  "id": "tr_age",
+  "message": "Исправь возраст Миши, ему 8 лет",
+  "intent": "travelers_update",
+  "tools": [
+   "traveler_update"
+  ],
+  "has_trip": false,
+  "check": {}
+ },
+ {
+  "id": "tickets",
+  "message": "Сколько стоят билеты из Москвы в Стамбул {d1}?",
+  "intent": "ticket_search",
+  "tools": [
+   "ticket_search"
+  ],
+  "has_trip": false,
+  "check": {
+   "no_write": true
+  }
+ },
+ {
+  "id": "hotels",
+  "message": "Найди отель в Казани с {d1} по {d2}",
+  "intent": "hotel_search",
+  "tools": [
+   "hotel_search"
+  ],
+  "has_trip": false,
+  "check": {
+   "no_write": true
+  }
+ },
+ {
+  "id": "excursion",
+  "message": "Какие экскурсии есть в Калининграде?",
+  "intent": "tour_search",
+  "tools": [
+   "tour_search"
+  ],
+  "has_trip": false,
+  "check": {
+   "no_write": true
+  }
+ },
+ {
+  "id": "offer",
+  "message": "Найди пакетный тур из Москвы в Анталью с вылетом {d1} на 7 ночей",
+  "intent": "tour_search",
+  "tools": [
+   "offer_search"
+  ],
+  "has_trip": false,
+  "check": {
+   "no_write": true
+  }
+ },
+ {
+  "id": "advice",
+  "message": "Что взять с собой в Сочи летом?",
+  "intent": "travel_advice",
+  "tools": [],
+  "has_trip": false,
+  "check": {
+   "no_write": true
+  }
+ },
+ {
+  "id": "small",
+  "message": "Привет!",
+  "intent": "small_talk",
+  "tools": [],
+  "has_trip": false,
+  "check": {
+   "no_write": true
+  }
+ },
+ {
+  "id": "unknown",
+  "message": "Реши квадратное уравнение x^2-4=0",
+  "intent": "unknown",
+  "tools": [],
+  "has_trip": false,
+  "check": {
+   "no_write": true
+  }
+ }
+]
